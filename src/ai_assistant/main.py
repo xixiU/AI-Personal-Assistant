@@ -809,11 +809,18 @@ class AIAssistant:
             for _i, _m in enumerate(context_messages):
                 logger.info(f"  [→AI] msg#{_i} {_m.summary()}")
 
-            # 引用链排查字段：随历史落盘，便于核对飞书 root_id 行为
+            # 引用链排查字段：随历史落盘，便于核对飞书 root_id 行为。
+            # 同时存储发言人身份信息（sender_id/chat_id 等），供引用链重建时恢复到
+            # user 消息的 metadata，用于运维模式鉴权（详见 _rebuild_context_from_chain）。
             chain_info = {
                 "message_id": message_id,
                 "parent_id": parsed.get("parent_id", ""),
                 "root_id": root_id,
+                "sender_id": parsed.get("sender_id", ""),
+                "sender_name": parsed.get("sender_name", ""),
+                "sender_display_name": parsed.get("sender_display_name", ""),
+                "chat_id": parsed.get("chat_id", ""),
+                "chat_type": parsed.get("chat_type", "p2p"),
             }
 
             # 获取用户信息（飞书通讯录 API，失败不阻断流程）
@@ -970,10 +977,25 @@ class AIAssistant:
             if query:
                 query = re.sub(r"@_user_\d+\s*", "", query).strip()
             if query:
+                # 重建 user 消息时也要带上 chain_info 里的身份信息（operator_id/chat_id）：
+                # 引用链继承运维模式时，_send_with_context_operations 从最后一条 user 消息
+                # 的 metadata 提取身份做鉴权。若历史消息的 metadata 是空的，就会被判定为
+                # user_id=unknown、chat_id=None，即使人在授权群里也会鉴权失败。
+                # chain_info 是落盘时存的飞书事件原始字段（见 chat_history.py 的 add_chat），
+                # 包含完整的 sender_id/chat_id/chat_type 等，这里原样映射到 operator_* 字段。
+                chain_info = rec.get("chain_info") or {}
+                user_metadata = {
+                    "operator_id": chain_info.get("sender_id", ""),
+                    "operator_name": chain_info.get("sender_name", ""),
+                    "operator_display_name": chain_info.get("sender_display_name", ""),
+                    "chat_id": chain_info.get("chat_id", ""),
+                    "source": "feishu"
+                }
                 rebuilt.append(Message(
                     role="user",
                     content=[Content(type="text", data=query)],
                     timestamp=datetime.now(),
+                    metadata=user_metadata,
                 ))
             if answer:
                 # 把该轮落盘的 metadata（含 mode）一并带回：模式继承判定读它来识别
