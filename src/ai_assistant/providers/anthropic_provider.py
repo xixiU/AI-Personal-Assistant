@@ -1293,6 +1293,42 @@ class AnthropicProvider(AIProvider):
         ]
         return any(kw in text_lower for kw in tool_intent_keywords)
 
+    def _send_refusal_alert(
+        self,
+        mode: str,
+        round_num: int,
+        input_tokens: int,
+        query: str
+    ):
+        """
+        发送 refusal 告警通知
+
+        Args:
+            mode: 对话模式（agentic/operations）
+            round_num: 轮次
+            input_tokens: 输入 token 数量
+            query: 查询内容（前 200 字符）
+        """
+        try:
+            from ai_assistant.utils.ai_alert import report_ai_error
+
+            detail = (
+                f"mode={mode}, round={round_num}, input_tokens={input_tokens:,}, "
+                f"可能原因: 输入 token 接近 200K 上限 或 触发安全过滤 或 工具结果过大"
+            )
+
+            report_ai_error(
+                error_type="api",
+                detail=detail,
+                provider=self.__class__.__name__,
+                model=self.model,
+                mode=mode,
+                query_preview=query,
+            )
+            logger.info(f"Refusal 告警已发送: mode={mode}, round={round_num}, tokens={input_tokens}")
+        except Exception as e:
+            logger.error(f"发送 refusal 告警失败: {e}", exc_info=True)
+
     def _send_with_context(
         self,
         messages: List[Message],
@@ -1696,6 +1732,15 @@ class AnthropicProvider(AIProvider):
                 # 处理 refusal 响应（输入过大或触发安全过滤）
                 if response.stop_reason == "refusal":
                     logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
+
+                    # 发送告警通知
+                    self._send_refusal_alert(
+                        mode="agentic",
+                        round_num=round_num,
+                        input_tokens=response.usage.input_tokens,
+                        query=self._extract_last_user_text(messages)[:200] if messages else "未知"
+                    )
+
                     return (
                         "抱歉，当前分析内容过大，请尝试：\n"
                         "1. 提供更具体的问题描述\n"
@@ -2277,6 +2322,15 @@ class AnthropicProvider(AIProvider):
                 # 处理 refusal 响应（输入过大或触发安全过滤）
                 if response.stop_reason == "refusal":
                     logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
+
+                    # 发送告警通知
+                    self._send_refusal_alert(
+                        mode="operations",
+                        round_num=round_num,
+                        input_tokens=response.usage.input_tokens,
+                        query=self._extract_last_user_text(messages)[:200] if messages else "未知"
+                    )
+
                     return (
                         "抱歉，当前查询结果过大，请尝试：\n"
                         "1. 更具体的查询条件\n"
