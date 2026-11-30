@@ -1298,24 +1298,42 @@ class AnthropicProvider(AIProvider):
         mode: str,
         round_num: int,
         input_tokens: int,
-        query: str
+        query: str,
+        response
     ):
         """
         发送 refusal 告警通知
 
         Args:
-            mode: 对话模式（agentic/operations）
+            mode: 对话模式（agentic/operations/rag）
             round_num: 轮次
             input_tokens: 输入 token 数量
             query: 查询内容（前 200 字符）
+            response: Anthropic API 响应对象
         """
         try:
             from ai_assistant.utils.ai_alert import report_ai_error
 
-            detail = (
-                f"mode={mode}, round={round_num}, input_tokens={input_tokens:,}, "
-                f"可能原因: 输入 token 接近 200K 上限 或 触发安全过滤 或 工具结果过大"
-            )
+            # 提取 API 返回的实际错误信息（如果有）
+            api_error_message = ""
+            if hasattr(response, 'error') and response.error:
+                api_error_message = str(response.error)
+            elif hasattr(response, 'stop_reason_details') and response.stop_reason_details:
+                api_error_message = str(response.stop_reason_details)
+
+            # 构建告警消息（只展示事实，不猜测）
+            detail_parts = [
+                f"mode={mode}",
+                f"round={round_num}",
+                f"input_tokens={input_tokens:,}",
+                f"query_preview={query}",
+            ]
+
+            # 如果 API 有返回错误信息，添加
+            if api_error_message:
+                detail_parts.append(f"api_error={api_error_message}")
+
+            detail = ", ".join(detail_parts)
 
             report_ai_error(
                 error_type="api",
@@ -1738,7 +1756,8 @@ class AnthropicProvider(AIProvider):
                         mode="agentic",
                         round_num=round_num,
                         input_tokens=response.usage.input_tokens,
-                        query=self._extract_last_user_text(messages)[:200] if messages else "未知"
+                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                        response=response
                     )
 
                     return (
@@ -2328,7 +2347,8 @@ class AnthropicProvider(AIProvider):
                         mode="operations",
                         round_num=round_num,
                         input_tokens=response.usage.input_tokens,
-                        query=self._extract_last_user_text(messages)[:200] if messages else "未知"
+                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                        response=response
                     )
 
                     return (
@@ -2801,6 +2821,30 @@ class AnthropicProvider(AIProvider):
             # 如果重试后仍失败（timeout/connection），直接返回
             if error_result:
                 return error_result
+
+            # 处理 refusal 响应（输入过大或触发安全过滤）
+            if response.stop_reason == "refusal":
+                logger.warning(f"RAG 模式 Claude 拒绝响应（refusal）")
+
+                # 发送告警通知
+                self._send_refusal_alert(
+                    mode="rag",
+                    round_num=1,  # RAG 模式没有多轮
+                    input_tokens=response.usage.input_tokens,
+                    query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                    response=response
+                )
+
+                return (
+                    "抱歉，检索到的文档内容过多，请尝试：\n"
+                    "1. 提供更具体的问题描述\n"
+                    "2. 新建对话（而非持续追问）",
+                    {
+                        "mode": "rag",
+                        "error": "refusal",
+                        "error_detail": f"stop_reason=refusal, input_tokens={response.usage.input_tokens}"
+                    }
+                )
 
             reply = ""
             for block in response.content:
