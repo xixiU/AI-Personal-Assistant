@@ -1693,6 +1693,21 @@ class AnthropicProvider(AIProvider):
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
+                # 处理 refusal 响应（输入过大或触发安全过滤）
+                if response.stop_reason == "refusal":
+                    logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
+                    return (
+                        "抱歉，当前分析内容过大，请尝试：\n"
+                        "1. 提供更具体的问题描述\n"
+                        "2. 缩小代码搜索范围（如指定文件路径）\n"
+                        "3. 减少日志文件大小或使用更精确的关键词",
+                        {
+                            "mode": "agentic",
+                            "error": "refusal",
+                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
+                        }
+                    )
+
                 # 收集本轮的 assistant 消息内容（顺带剔除会让下一轮 400 的空 text block）
                 assistant_content, tool_uses, collect_notes = collect_assistant_content(response.content)
                 for note in collect_notes:
@@ -2197,9 +2212,24 @@ class AnthropicProvider(AIProvider):
         ])
 
         # 注入飞书文档（如果有）
+        # Operations 模式：只传递文档标题，不传递完整内容，避免 token 超限
         if doc_context:
             system_parts.append("")
-            system_parts.append(doc_context)
+            # 从 doc_context 中提取文档标题（以 "## " 开头的行）
+            doc_titles = []
+            for line in doc_context.split('\n'):
+                if line.startswith('## '):
+                    # 提取标题（去掉 "## " 前缀）
+                    title = line[3:].strip()
+                    doc_titles.append(title)
+
+            if doc_titles:
+                system_parts.append("相关文档标题（仅供参考，运维操作以实际查询结果为准）：")
+                for idx, title in enumerate(doc_titles[:5], 1):  # 最多显示 5 个标题
+                    system_parts.append(f"{idx}. {title}")
+            else:
+                # 如果无法提取标题，添加一个简短说明
+                system_parts.append("注：已检索到相关文档，运维操作请以实际查询结果为准。")
 
         system_prompt = "\n".join(system_parts)
 
@@ -2261,6 +2291,21 @@ class AnthropicProvider(AIProvider):
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
+                # 处理 refusal 响应（输入过大或触发安全过滤）
+                if response.stop_reason == "refusal":
+                    logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
+                    return (
+                        "抱歉，当前查询结果过大，请尝试：\n"
+                        "1. 更具体的查询条件\n"
+                        "2. 减少查询的机器数量\n"
+                        "3. 缩小日志查询范围（减少行数或使用更精确的过滤条件）",
+                        {
+                            "mode": "operations",
+                            "error": "refusal",
+                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
+                        }
+                    )
+
                 # 收集本轮的 assistant 消息内容（同时剔除会让下一轮 400 的空 text block）
                 assistant_content, tool_uses, collect_notes = collect_assistant_content(response.content)
                 for note in collect_notes:
@@ -2305,6 +2350,23 @@ class AnthropicProvider(AIProvider):
                     try:
                         result = self._execute_operations_tool(tool_name, tool_input, chat_id=chat_id)
                         result_str = json.dumps(result, ensure_ascii=False)
+
+                        # 限制工具结果大小（最多 2000 字符），避免 token 超限导致 refusal
+                        if len(result_str) > 2000:
+                            logger.warning(f"运维工具 {tool_name} 结果过大（{len(result_str)} 字符），截断到 2000 字符")
+                            # 保留结果的前 1500 字符 + 提示信息
+                            truncated_result = {
+                                "summary": "结果过大，已截断",
+                                "preview": result_str[:1500],
+                                "total_length": len(result_str),
+                                "hint": "结果被截断，请使用更精确的查询条件（如指定具体应用名、减少日志行数、使用更精确的过滤模式）"
+                            }
+                            # 如果原结果是 dict 且有 success 字段，保留状态信息
+                            if isinstance(result, dict):
+                                truncated_result["success"] = result.get("success", True)
+                                if "error" in result:
+                                    truncated_result["error"] = result["error"]
+                            result_str = json.dumps(truncated_result, ensure_ascii=False)
 
                         # 完全相同的(工具, 参数)重复失败保护。
                         # 这里只拦"同工具+同参数+又失败"，不拦同名工具连续调用——
