@@ -2811,9 +2811,13 @@ class AnthropicProvider(AIProvider):
         messages: List[Message],
         doc_context: str,
         session_id: Optional[str] = None,
+        _refusal_retry: bool = False,
     ) -> tuple[str, dict]:
         """
         标准 RAG 模式（原有实现）
+
+        Args:
+            _refusal_retry: 内部参数，标记是否是 refusal 重试（避免无限递归）
 
         Returns:
             (reply_text, metadata) 元组
@@ -2871,9 +2875,25 @@ class AnthropicProvider(AIProvider):
 
             # 处理 refusal 响应（输入过大或触发安全过滤）
             if response.stop_reason == "refusal":
-                logger.warning(f"RAG 模式 Claude 拒绝响应（refusal）")
+                logger.warning(
+                    f"RAG 模式 Claude 拒绝响应（refusal），input_tokens={response.usage.input_tokens}"
+                )
 
-                # 发送告警通知
+                # 未重试过且有文档内容：尝试减少文档后重试
+                if not _refusal_retry and doc_context:
+                    logger.info("RAG 模式 refusal，尝试减少文档数量后重试")
+
+                    # 从 doc_context 中提取前 2 篇文档
+                    truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
+
+                    if truncated_context and truncated_context != doc_context:
+                        logger.info("已截取前 2 篇文档，重新调用")
+                        # 递归调用自己，传入截断的文档
+                        return self._send_with_context_standard(
+                            messages, truncated_context, session_id, _refusal_retry=True
+                        )
+
+                # 重试后仍 refusal 或无文档可截断：发送告警并返回
                 self._send_refusal_alert(
                     mode="rag",
                     round_num=1,  # RAG 模式没有多轮
@@ -2948,6 +2968,57 @@ class AnthropicProvider(AIProvider):
                 "mode": "rag", "error": error_type,
                 "error_detail": ", ".join(detail_parts),
             }
+
+    def _truncate_doc_context(self, doc_context: str, max_docs: int = 2) -> str:
+        """
+        从 doc_context 中截取前 N 篇文档
+
+        doc_context 格式示例：
+        以下是相关的飞书知识库文档内容：
+
+        ## 文档标题1
+        📎 原文链接: https://...
+        文档内容...
+
+        ## 文档标题2
+        ...
+
+        Args:
+            doc_context: 完整的文档上下文
+            max_docs: 保留的最大文档数
+
+        Returns:
+            截取后的文档上下文
+        """
+        if not doc_context or max_docs <= 0:
+            return ""
+
+        lines = doc_context.split("\n")
+        if not lines:
+            return ""
+
+        # 找到所有文档标题行的索引（以 "## " 开头）
+        doc_indices = []
+        for i, line in enumerate(lines):
+            if line.startswith("## "):
+                doc_indices.append(i)
+
+        if not doc_indices:
+            # 没有文档标题，返回原文
+            return doc_context
+
+        if len(doc_indices) <= max_docs:
+            # 文档数已经不超过限制，返回原文
+            return doc_context
+
+        # 截取到第 max_docs 篇文档的末尾
+        # 下一篇文档的起始行就是截断点
+        cutoff_line = doc_indices[max_docs]
+        truncated_lines = lines[:cutoff_line]
+
+        result = "\n".join(truncated_lines)
+        logger.info(f"文档上下文截断: {len(doc_indices)} 篇 → {max_docs} 篇")
+        return result
 
     def check_health(self) -> bool:
         """检查 Anthropic API 服务健康状态"""
@@ -3040,6 +3111,12 @@ class AnthropicProvider(AIProvider):
                 subcall="doc_title_filter",
             )
             logger.info(f"Claude 标题过滤输出: {text.strip()[:200]}")
+
+            # 检查是否明确返回"编号：0"（表示无相关文档）
+            normalized = text.strip().replace(" ", "").replace("：", ":")
+            if normalized in ("编号:0", "0", "编号：0"):
+                logger.info("AI 过滤结果：无相关文档（编号：0）")
+                return []
 
             selected_indices = parse_doc_index_list(text, len(candidates), max_docs)
             if not selected_indices:
