@@ -282,7 +282,25 @@ class FeishuDocManager:
             if not results and candidates:
                 logger.info(f"AI 过滤后无结果，使用原始检索结果")
                 results = candidates[:self.MAX_DOCS_IN_PROMPT]
+
+            # 合并本地直查结果和向量检索结果
+            # 注意：grep_docs 不经过 AI 标题过滤（内容命中的文件标题可能看不出关联）
             results = grep_docs + results
+
+            # 总量控制：如果文档总字符数预估超过阈值，优先保留 AI 过滤的结果
+            # 预估字符数 = 每篇文档取前 15000 字符（单篇截断限制）
+            if results:
+                estimated_chars = sum(min(len(doc.get("content", "")), 15000) for doc in results)
+                if estimated_chars > 25000:
+                    logger.warning(
+                        f"文档总字符数预估 {estimated_chars}，超过阈值 25000，"
+                        f"将优先保留向量检索结果，限制本地直查结果"
+                    )
+                    # 策略：保留所有向量检索结果（已经过 AI 过滤），本地直查结果只保留前 1 篇
+                    if grep_docs:
+                        kept_grep = grep_docs[:1]
+                        logger.info(f"本地直查结果从 {len(grep_docs)} 篇缩减到 {len(kept_grep)} 篇")
+                        results = kept_grep + [d for d in results if d not in grep_docs]
 
         # 拼接文档内容，限制总字符数避免 prompt 过大
         max_total_chars = 50000
