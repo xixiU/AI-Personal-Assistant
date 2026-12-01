@@ -811,15 +811,18 @@ class AnthropicProvider(AIProvider):
         self.operations_enabled = enabled
         logger.info(f"运维工具已{'启用' if enabled else '禁用'}")
 
-    def _call_with_retry(self, mode: str, **api_kwargs):
+    def _call_with_retry(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
         """
         带通用错误重试的 API 调用包装器
 
         针对临时性错误（timeout、connection、5xx）重试 1 次，间隔 2 秒。
+        针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次。
         不重试的错误：auth、quota、rate_limit、400 等。
 
         Args:
             mode: 模式标识（用于日志）
+            doc_context: 文档上下文（可选），用于 refusal 重试时截断文档
+            _refusal_retried: 内部标记，是否已经重试过 refusal（避免无限递归）
             **api_kwargs: 传递给 self.client.messages.create 的参数
 
         Returns:
@@ -829,6 +832,37 @@ class AnthropicProvider(AIProvider):
         for attempt in range(2):
             try:
                 response = self.client.messages.create(**api_kwargs)
+
+                # 检查 refusal 响应（输入过大或触发安全过滤）
+                if response.stop_reason == "refusal" and not _refusal_retried and doc_context:
+                    logger.warning(
+                        f"{mode} 模式 refusal，尝试减少文档后重试, "
+                        f"input_tokens={response.usage.input_tokens}"
+                    )
+
+                    # 截断文档（只保留前 2 篇）
+                    truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
+
+                    if truncated_context and truncated_context != doc_context:
+                        logger.info(f"{mode} 模式已截取前 2 篇文档，重新发送请求")
+
+                        # 替换 system 中的文档部分
+                        original_system = api_kwargs.get("system", "")
+                        if original_system and doc_context in original_system:
+                            new_system = original_system.replace(doc_context, truncated_context)
+                            api_kwargs["system"] = new_system
+
+                        # 递归调用自己，标记已重试
+                        return self._call_with_retry(
+                            mode=mode,
+                            doc_context=truncated_context,
+                            _refusal_retried=True,
+                            **api_kwargs
+                        )
+                    else:
+                        logger.warning(f"{mode} 模式 refusal，但文档已经很少或无法截断")
+
+                # 正常响应或 refusal 无法重试
                 return response, None
 
             except anthropic.APITimeoutError as e:
@@ -1729,9 +1763,10 @@ class AnthropicProvider(AIProvider):
                 logger.debug(f"请求体骨架(round={round_num}): {describe_api_messages(api_messages)}")
 
             try:
-                # 通用错误重试：timeout、connection、5xx 重试 1 次
+                # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
                 response, error_result = self._call_with_retry(
                     mode="Agentic",
+                    doc_context=doc_context,
                     model=self.model,
                     max_tokens=4096,
                     system=system_prompt,
@@ -1751,146 +1786,29 @@ class AnthropicProvider(AIProvider):
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
-                # 处理 refusal 响应（输入过大或触发安全过滤）
+                # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
                 if response.stop_reason == "refusal":
-                    logger.warning(
-                        f"Agentic 模式 Claude 拒绝响应（refusal），round={round_num}, "
+                    logger.error(
+                        f"Agentic 模式 refusal 重试后仍失败, round={round_num}, "
                         f"input_tokens={response.usage.input_tokens}"
                     )
-
-                    # 首次 refusal 且有文档：尝试减少文档后重试
-                    if round_num == 1 and doc_context:
-                        logger.info("Agentic 模式 refusal，尝试减少文档数量后重试")
-
-                        # 截断文档上下文（只保留前 2 篇）
-                        truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
-
-                        if truncated_context and truncated_context != doc_context:
-                            logger.info("已截取前 2 篇文档，重新构建 system prompt 并继续")
-
-                            # 重新构建 system prompt（使用截断后的文档）
-                            system_parts_retry = list(system_parts[:])  # 复制基础部分
-                            # 找到文档注入的位置并替换
-                            # system_parts 在第 1492-1668 行构建，文档在第 1670-1672 行注入
-                            # 我们需要重建整个 system prompt
-                            system_parts_new = [
-                                "你是一个问题排查助手，帮助交付、运维人员分析日志和现象，找出问题原因，"
-                                "并给出他们能照着做的处理步骤。",
-                                "",
-                                "【重要】当用户消息里包含图片时，你能完整看到图片内容（包括截图中的日志文字、报错信息、代码片段等）。"
-                                "不要说'看不到图片'或'图片被省略'——你能看到，请直接分析图片里的内容。",
-                            ]
-                            # 追加排查指引等内容（从 system_parts 中提取，跳过文档部分）
-                            # 由于 system_parts 已经包含完整内容，我们直接重建更简单
-                            # 获取原 system_prompt 中不包含 doc_context 的部分
-                            original_system = system_prompt
-                            if doc_context in original_system:
-                                # 移除旧文档，插入新文档
-                                system_prompt_new = original_system.replace(doc_context, truncated_context)
-                            else:
-                                system_prompt_new = original_system
-
-                            # 重新发送请求
-                            response_retry, error_result_retry = self._call_with_retry(
-                                mode="Agentic",
-                                model=self.model,
-                                max_tokens=4096,
-                                system=system_prompt_new,
-                                messages=api_messages,
-                                tools=tools_schema,
-                            )
-
-                            # 重试失败，返回错误
-                            if error_result_retry:
-                                logger.error("Agentic 模式 refusal 重试后仍失败（通用错误）")
-                                return error_result_retry
-
-                            # 检查重试结果
-                            if response_retry.stop_reason == "refusal":
-                                logger.warning(
-                                    f"Agentic 模式 refusal 重试后仍 refusal, "
-                                    f"input_tokens={response_retry.usage.input_tokens}"
-                                )
-                                # 重试后仍 refusal，发送告警并返回
-                                self._send_refusal_alert(
-                                    mode="agentic",
-                                    round_num=round_num,
-                                    input_tokens=response_retry.usage.input_tokens,
-                                    query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                                    response=response_retry
-                                )
-                                return (
-                                    "抱歉，当前分析内容过大，即使减少文档后仍无法处理，请尝试：\n"
-                                    "1. 提供更具体的问题描述\n"
-                                    "2. 缩小代码搜索范围（如指定文件路径）\n"
-                                    "3. 减少日志文件大小或使用更精确的关键词",
-                                    {
-                                        "mode": "agentic",
-                                        "error": "refusal",
-                                        "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response_retry.usage.input_tokens}, retried=true"
-                                    }
-                                )
-
-                            # 重试成功，使用新响应继续
-                            logger.info(
-                                f"Agentic 模式 refusal 重试成功: stop_reason={response_retry.stop_reason}, "
-                                f"tokens(input:{response_retry.usage.input_tokens}, output:{response_retry.usage.output_tokens})"
-                            )
-                            response = response_retry
-                            system_prompt = system_prompt_new  # 更新 system prompt 供后续轮次使用
-                            # 继续处理响应（不要 return，让代码继续执行到下面的正常流程）
-
-                        else:
-                            # 文档已经很少或无法截断，直接返回错误
-                            logger.warning("Agentic 模式 refusal，但文档已经很少，无法进一步截断")
-                            self._send_refusal_alert(
-                                mode="agentic",
-                                round_num=round_num,
-                                input_tokens=response.usage.input_tokens,
-                                query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                                response=response
-                            )
-                            return (
-                                "抱歉，当前分析内容过大，请尝试：\n"
-                                "1. 提供更具体的问题描述\n"
-                                "2. 缩小代码搜索范围（如指定文件路径）\n"
-                                "3. 减少日志文件大小或使用更精确的关键词",
-                                {
-                                    "mode": "agentic",
-                                    "error": "refusal",
-                                    "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}, no_docs_to_truncate=true"
-                                }
-                            )
-                    else:
-                        # 非首轮 refusal 或无文档可截断，直接返回错误
-                        logger.warning(f"Agentic 模式 refusal（round={round_num}），无法重试")
-                        self._send_refusal_alert(
-                            mode="agentic",
-                            round_num=round_num,
-                            input_tokens=response.usage.input_tokens,
-                            query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                            response=response
-                        )
-                        return (
-                            "抱歉，当前分析内容过大，请尝试：\n"
-                            "1. 提供更具体的问题描述\n"
-                            "2. 缩小代码搜索范围（如指定文件路径）\n"
-                            "3. 减少日志文件大小或使用更精确的关键词",
-                            {
-                                "mode": "agentic",
-                                "error": "refusal",
-                                "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
-                            }
-                        )
-
-                # refusal 处理完毕，检查是否还是 refusal（重试成功的情况会继续执行）
-                if response.stop_reason == "refusal":
-                    # 这个分支理论上走不到（上面已经处理了所有 refusal 情况）
-                    # 但为了安全起见，仍然保留一个兜底
-                    logger.error(f"Agentic 模式 refusal 未被正确处理，这不应该发生")
+                    self._send_refusal_alert(
+                        mode="agentic",
+                        round_num=round_num,
+                        input_tokens=response.usage.input_tokens,
+                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                        response=response
+                    )
                     return (
-                        "抱歉，遇到未预期的错误，请稍后重试",
-                        {"mode": "agentic", "error": "refusal", "error_detail": "unexpected_refusal_fallthrough"}
+                        "抱歉，当前分析内容过大，请尝试：\n"
+                        "1. 提供更具体的问题描述\n"
+                        "2. 缩小代码搜索范围（如指定文件路径）\n"
+                        "3. 减少日志文件大小或使用更精确的关键词",
+                        {
+                            "mode": "agentic",
+                            "error": "refusal",
+                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
+                        }
                     )
 
                 # 收集本轮的 assistant 消息内容（顺带剔除会让下一轮 400 的空 text block）
@@ -2472,9 +2390,10 @@ class AnthropicProvider(AIProvider):
                 logger.debug(f"请求体骨架(round={round_num}): {describe_api_messages(api_messages)}")
 
             try:
-                # 通用错误重试：timeout、connection、5xx 重试 1 次
+                # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
                 response, error_result = self._call_with_retry(
                     mode="Operations",
+                    doc_context=doc_context,
                     model=self.model,
                     max_tokens=4096,
                     system=system_prompt,
@@ -2491,9 +2410,12 @@ class AnthropicProvider(AIProvider):
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
-                # 处理 refusal 响应（输入过大或触发安全过滤）
+                # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
                 if response.stop_reason == "refusal":
-                    logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
+                    logger.error(
+                        f"Operations 模式 refusal 重试后仍失败, round={round_num}, "
+                        f"input_tokens={response.usage.input_tokens}"
+                    )
 
                     # 发送告警通知
                     self._send_refusal_alert(
@@ -3079,21 +3001,16 @@ AI 回答：
         messages: List[Message],
         doc_context: str,
         session_id: Optional[str] = None,
-        _refusal_retry: bool = False,
     ) -> tuple[str, dict]:
         """
         标准 RAG 模式（原有实现）
-
-        Args:
-            _refusal_retry: 内部参数，标记是否是 refusal 重试（避免无限递归）
 
         Returns:
             (reply_text, metadata) 元组
             metadata 包含 doc_count（检索到的文档数）等
         """
         # 检查文档上下文是否有有效文档（无有效文档时降级）
-        # 只在首次调用时检查（_refusal_retry=False），避免 refusal 重试后又降级
-        if not _refusal_retry:
+        if doc_context:
             # 统计文档数：doc_context 中每个 "## " 开头表示一篇文档
             doc_count = 0
             if doc_context:
@@ -3149,9 +3066,10 @@ AI 回答：
 
             system_prompt = "\n\n".join(system_parts)
 
-            # 通用错误重试：timeout、connection、5xx 重试 1 次
+            # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
             response, error_result = self._call_with_retry(
                 mode="RAG",
+                doc_context=doc_context,
                 model=self.model,
                 max_tokens=4096,
                 system=system_prompt,
@@ -3162,27 +3080,13 @@ AI 回答：
             if error_result:
                 return error_result
 
-            # 处理 refusal 响应（输入过大或触发安全过滤）
+            # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
             if response.stop_reason == "refusal":
-                logger.warning(
-                    f"RAG 模式 Claude 拒绝响应（refusal），input_tokens={response.usage.input_tokens}"
+                logger.error(
+                    f"RAG 模式 refusal 重试后仍失败，input_tokens={response.usage.input_tokens}"
                 )
 
-                # 未重试过且有文档内容：尝试减少文档后重试
-                if not _refusal_retry and doc_context:
-                    logger.info("RAG 模式 refusal，尝试减少文档数量后重试")
-
-                    # 从 doc_context 中提取前 2 篇文档
-                    truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
-
-                    if truncated_context and truncated_context != doc_context:
-                        logger.info("已截取前 2 篇文档，重新调用")
-                        # 递归调用自己，传入截断的文档
-                        return self._send_with_context_standard(
-                            messages, truncated_context, session_id, _refusal_retry=True
-                        )
-
-                # 重试后仍 refusal：尝试降级到代码排查模式
+                # 尝试降级到代码排查模式
                 logger.warning("RAG 模式 refusal 重试后仍失败，尝试降级到代码排查模式")
                 user_message = self._extract_last_user_text(messages)
                 fallback_result = self._fallback_to_operations(
@@ -3236,20 +3140,19 @@ AI 回答：
                 if doc_context.startswith("## "):
                     doc_count += 1
 
-            # 判断是否需要降级到代码排查（只在首次调用时检查）
-            if not _refusal_retry:
-                user_message = self._extract_last_user_text(messages)
-                if self._should_fallback_to_operations(
-                    user_question=user_message,
-                    ai_answer=reply,
-                    doc_count=doc_count
-                ):
-                    logger.info("RAG 回答质量不足，降级到代码排查模式")
-                    return self._fallback_to_operations(
-                        messages=messages,
-                        user_message=user_message,
-                        reason="answer_quality_insufficient"
-                    )
+            # 判断是否需要降级到代码排查
+            user_message = self._extract_last_user_text(messages)
+            if self._should_fallback_to_operations(
+                user_question=user_message,
+                ai_answer=reply,
+                doc_count=doc_count
+            ):
+                logger.info("RAG 回答质量不足，降级到代码排查模式")
+                return self._fallback_to_operations(
+                    messages=messages,
+                    user_message=user_message,
+                    reason="answer_quality_insufficient"
+                )
 
             metadata = {
                 "mode": "rag",

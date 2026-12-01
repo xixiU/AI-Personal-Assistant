@@ -288,9 +288,9 @@ class FeishuDocManager:
             results = grep_docs + results
 
             # 总量控制：如果文档总字符数预估超过阈值，优先保留 AI 过滤的结果
-            # 预估字符数 = 每篇文档取前 15000 字符（单篇截断限制）
+            # 预估字符数 = 每篇文档取前 10000 字符（单篇截断限制）
             if results:
-                estimated_chars = sum(min(len(doc.get("content", "")), 15000) for doc in results)
+                estimated_chars = sum(min(len(doc.get("content", "")), 10000) for doc in results)
                 if estimated_chars > 25000:
                     logger.warning(
                         f"文档总字符数预估 {estimated_chars}，超过阈值 25000，"
@@ -310,8 +310,8 @@ class FeishuDocManager:
         for doc in results:
             content = doc["content"]
             # 单篇文档截断（避免超大文件占满配额）
-            if len(content) > 15000:
-                content = content[:15000] + "\n...（文档内容过长，已截断）"
+            if len(content) > 10000:
+                content = content[:10000] + "\n...（文档内容过长，已截断）"
             if total_chars + len(content) > max_total_chars:
                 logger.debug(f"总字符数达到上限 {max_total_chars}，跳过: {doc['title']}")
                 continue
