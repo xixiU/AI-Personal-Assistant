@@ -171,13 +171,23 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .empty { padding: 40px 16px; text-align: center; color: var(--text-3); }
 
 /* 问答历史表格列宽优化 */
-.table th:nth-child(1), .table td:nth-child(1) { width: 140px; } /* 时间 */
-.table th:nth-child(2), .table td:nth-child(2) { width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
-.table th:nth-child(3), .table td:nth-child(3) { width: 60px; white-space: nowrap; } /* 来源 */
-.table th:nth-child(4), .table td:nth-child(4) { width: auto; } /* 问题 */
-.table th:nth-child(5), .table td:nth-child(5) { width: auto; } /* 回答/反馈内容 */
-.table th:nth-child(6), .table td:nth-child(6) { width: 70px; text-align: center; white-space: nowrap; } /* 反馈/类型 */
-.table th:nth-child(7), .table td:nth-child(7) { width: 60px; text-align: center; white-space: nowrap; } /* 详情按钮 */
+.qa-table th:nth-child(1), .qa-table td:nth-child(1) { width: 140px; } /* 时间 */
+.qa-table th:nth-child(2), .qa-table td:nth-child(2) { width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+.qa-table th:nth-child(3), .qa-table td:nth-child(3) { width: 60px; white-space: nowrap; } /* 来源 */
+.qa-table th:nth-child(4), .qa-table td:nth-child(4) { width: auto; } /* 问题 */
+.qa-table th:nth-child(5), .qa-table td:nth-child(5) { width: auto; } /* 回答/反馈内容 */
+.qa-table th:nth-child(6), .qa-table td:nth-child(6) { width: 70px; text-align: center; white-space: nowrap; } /* 反馈/类型 */
+.qa-table th:nth-child(7), .qa-table td:nth-child(7) { width: 60px; text-align: center; white-space: nowrap; } /* 详情按钮 */
+
+/* 用户管理表格列宽优化 */
+.users-table th:nth-child(1), .users-table td:nth-child(1) { width: 120px; } /* 用户名 */
+.users-table th:nth-child(2), .users-table td:nth-child(2) { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 显示名 */
+.users-table th:nth-child(3), .users-table td:nth-child(3) { width: 80px; white-space: nowrap; } /* 角色 */
+.users-table th:nth-child(4), .users-table td:nth-child(4) { width: 80px; white-space: nowrap; } /* 状态 */
+.users-table th:nth-child(5), .users-table td:nth-child(5) { width: 80px; white-space: nowrap; } /* 飞书 */
+.users-table th:nth-child(6), .users-table td:nth-child(6) { width: 160px; white-space: nowrap; } /* 创建时间 */
+.users-table th:nth-child(7), .users-table td:nth-child(7) { width: 160px; white-space: nowrap; } /* 最近登录 */
+.users-table th:nth-child(8), .users-table td:nth-child(8) { width: 180px; white-space: nowrap; } /* 操作 */
 
 .badge { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; background: var(--surface-2); color: var(--text-2); }
 .badge.blue { background: var(--primary-soft); color: var(--primary); }
