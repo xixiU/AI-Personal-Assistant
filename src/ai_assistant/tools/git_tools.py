@@ -8,6 +8,7 @@ Git 只读代码工具
 import subprocess
 import os
 import re
+import json
 from pathlib import Path
 from typing import List, Dict, Any, Optional
 from loguru import logger
@@ -629,6 +630,10 @@ class GitTools:
             pending_context = []  # 出现在匹配行之前的上下文，先缓存再挂到下一个匹配
             last_file = None
 
+            # 限制总结果大小，避免超限
+            total_size = 0
+            MAX_TOTAL_SIZE = 500000  # 50万字符
+
             for line in lines:
                 if not line or line == "--":
                     continue
@@ -649,6 +654,21 @@ class GitTools:
                     if pending_context:
                         item["context"] = pending_context
                         pending_context = []
+
+                    # 检查总大小
+                    result_size = len(json.dumps(item, ensure_ascii=False))
+                    if total_size + result_size > MAX_TOTAL_SIZE:
+                        logger.warning(
+                            f"search_code 结果达到大小上限（{MAX_TOTAL_SIZE:,} 字符），"
+                            f"已返回 {len(results)}/{len(lines)} 个结果"
+                        )
+                        truncated = True
+                        results.append({
+                            "truncated_message": f"结果过多，已截断。共找到约 {len(lines)} 个匹配，只返回前 {len(results)} 个。建议缩小查询范围或使用更精确的过滤条件。"
+                        })
+                        break
+
+                    total_size += result_size
                     results.append(item)
                     continue
 

@@ -1834,6 +1834,22 @@ class AnthropicProvider(AIProvider):
                             try:
                                 result = future.result(timeout=30)
                                 result_str = json.dumps(result, ensure_ascii=False)
+
+                                # === 限制工具结果大小，避免超限 ===
+                                MAX_TOOL_RESULT_SIZE = 100000  # 10万字符（约6.5万 tokens）
+                                if len(result_str) > MAX_TOOL_RESULT_SIZE:
+                                    logger.warning(
+                                        f"工具 {tool_name} 结果过大（{len(result_str):,} 字符），"
+                                        f"截断为 {MAX_TOOL_RESULT_SIZE:,} 字符"
+                                    )
+                                    truncated_result = {
+                                        "truncated": True,
+                                        "original_size": len(result_str),
+                                        "preview": result_str[:MAX_TOOL_RESULT_SIZE],
+                                        "message": f"结果过大（{len(result_str):,} 字符），已截断。建议缩小查询范围或使用更精确的过滤条件。"
+                                    }
+                                    result_str = json.dumps(truncated_result, ensure_ascii=False)
+
                                 if self.repo_manager and len(self.repo_manager.list_repos()) > 1:
                                     result_str = f"[当前仓库: {self.repo_manager.current_repo_name}] {result_str}"
                                 # 空 content 的 tool_result 会被上游以 400 拒绝
@@ -1845,7 +1861,7 @@ class AnthropicProvider(AIProvider):
                                     "tool_use_id": tool_use.id,
                                     "content": result_str
                                 })
-                                logger.info(f"工具 {tool_name} 完成: {len(result_str)} 字符")
+                                logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符")
                             except Exception as e:
                                 logger.error(f"并行工具 {tool_name} 失败: {e}")
                                 tool_results.append({
@@ -1870,6 +1886,22 @@ class AnthropicProvider(AIProvider):
                         try:
                             result = self._execute_tool(tool_name, tool_input, log_tools=log_tools)
                             result_str = json.dumps(result, ensure_ascii=False)
+
+                            # === 限制工具结果大小，避免超限 ===
+                            MAX_TOOL_RESULT_SIZE = 100000  # 10万字符（约6.5万 tokens）
+                            if len(result_str) > MAX_TOOL_RESULT_SIZE:
+                                logger.warning(
+                                    f"工具 {tool_name} 结果过大（{len(result_str):,} 字符），"
+                                    f"截断为 {MAX_TOOL_RESULT_SIZE:,} 字符"
+                                )
+                                truncated_result = {
+                                    "truncated": True,
+                                    "original_size": len(result_str),
+                                    "preview": result_str[:MAX_TOOL_RESULT_SIZE],
+                                    "message": f"结果过大（{len(result_str):,} 字符），已截断。建议缩小查询范围或使用更精确的过滤条件。"
+                                }
+                                result_str = json.dumps(truncated_result, ensure_ascii=False)
+
                             # 多仓库模式下，工具结果前缀加当前仓库名
                             if self.repo_manager and len(self.repo_manager.list_repos()) > 1:
                                 result_str = f"[当前仓库: {self.repo_manager.current_repo_name}] {result_str}"
@@ -1885,7 +1917,7 @@ class AnthropicProvider(AIProvider):
                             # 只打规模和摘要：这里曾把 6677 字符的 Java 源码整段
                             # 打进日志，既违反「不记录完整内容」，也把流程日志冲没了。
                             # 与并行分支保持一致（原先并行只打长度、串行打全文）。
-                            logger.info(f"工具 {tool_name} 完成: {len(result_str)} 字符")
+                            logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符")
                             if not is_log_tool:
                                 # summarize_obj 对 80 字符内的单行字符串原样透传，日志命中行会整行落盘
                                 logger.debug("工具 {} 结果: {}", tool_name, summarize_obj(result))
@@ -2407,6 +2439,21 @@ class AnthropicProvider(AIProvider):
                     try:
                         result = self._execute_operations_tool(tool_name, tool_input, chat_id=chat_id)
                         result_str = json.dumps(result, ensure_ascii=False)
+
+                        # === 限制工具结果大小，避免超限 ===
+                        MAX_TOOL_RESULT_SIZE = 100000  # 10万字符（约6.5万 tokens）
+                        if len(result_str) > MAX_TOOL_RESULT_SIZE:
+                            logger.warning(
+                                f"运维工具 {tool_name} 结果过大（{len(result_str):,} 字符），"
+                                f"截断为 {MAX_TOOL_RESULT_SIZE:,} 字符"
+                            )
+                            truncated_result = {
+                                "truncated": True,
+                                "original_size": len(result_str),
+                                "preview": result_str[:MAX_TOOL_RESULT_SIZE],
+                                "message": f"结果过大（{len(result_str):,} 字符），已截断。建议缩小查询范围或使用更精确的过滤条件。"
+                            }
+                            result_str = json.dumps(truncated_result, ensure_ascii=False)
 
                         # 完全相同的(工具, 参数)重复失败保护。
                         # 这里只拦"同工具+同参数+又失败"，不拦同名工具连续调用——
