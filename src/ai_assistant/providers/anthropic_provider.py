@@ -914,6 +914,8 @@ class AnthropicProvider(AIProvider):
                 messages=messages,
                 system=system_prompt,
             )
+            if not response.content:
+                raise ValueError(f"API 返回空 content: subcall={subcall}")
             return _join_prefill(prefill, response.content[0].text)
         except Exception as e:
             if not prefill or len(messages) < 2:
@@ -926,6 +928,8 @@ class AnthropicProvider(AIProvider):
                 messages=messages[:-1],
                 system=system_prompt,
             )
+            if not response.content:
+                raise ValueError(f"API 重试后仍返回空 content: subcall={subcall}")
             return response.content[0].text
 
     def extract_keywords(self, query_text: str) -> KeywordExtractionResult:
