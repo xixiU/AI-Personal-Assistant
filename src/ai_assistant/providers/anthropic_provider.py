@@ -2806,6 +2806,93 @@ class AnthropicProvider(AIProvider):
             logger.error(f"运维工具 {tool_name} 执行异常: {e}", exc_info=True)
             return {"success": False, "error": str(e), "data": None}
 
+    def _fallback_to_operations(
+        self,
+        messages: List[Message],
+        user_message: str,
+        reason: str = "no_relevant_docs"
+    ) -> tuple[str, Dict[str, Any]]:
+        """
+        RAG 模式降级到代码排查模式
+
+        Args:
+            messages: 消息列表
+            user_message: 用户消息
+            reason: 降级原因
+
+        Returns:
+            (回复文本, metadata)
+        """
+        logger.info(f"RAG 模式降级到 Operations 模式，原因: {reason}")
+
+        # 从 messages 的 metadata 中提取平台和用户信息
+        platform = "feishu"
+        user_id = None
+        chat_id = None
+
+        # 从最后一条 user 消息中提取 metadata
+        last_user_msg = next(
+            (msg for msg in reversed(messages) if msg.role == "user"), None
+        )
+        if last_user_msg and last_user_msg.metadata:
+            meta = last_user_msg.metadata
+            platform = meta.get("source", "feishu")
+            user_id = meta.get("operator_id") or meta.get("user_id")
+            chat_id = meta.get("chat_id")
+
+        # 检查是否有 Operations 权限
+        from ai_assistant.core.config import config
+        has_permission = False
+
+        if platform == "feishu" and user_id:
+            # 检查个人权限
+            operators = config.get("operations", {}).get("authorization", {}).get("operators", {}).get("feishu", [])
+            for op in operators:
+                if op.get("open_id") == user_id:
+                    has_permission = True
+                    break
+
+            # 检查群组权限
+            if not has_permission and chat_id:
+                groups = config.get("operations", {}).get("authorization", {}).get("groups", {}).get("feishu", [])
+                for group in groups:
+                    if group.get("chat_id") == chat_id:
+                        has_permission = True
+                        break
+
+        if not has_permission:
+            logger.warning(f"用户 {user_id} 无 Operations 权限，无法自动切换")
+            return (
+                "抱歉，在知识库中未找到相关信息。如需代码排查，请联系管理员开通权限。",
+                {"mode": "rag", "fallback": "denied", "reason": reason}
+            )
+
+        # 切换到 Operations 模式
+        logger.info(f"用户 {user_id} 有权限，切换到 Operations 模式")
+
+        try:
+            # 注入空文档上下文（代码排查模式不需要文档）
+            response_text, metadata = self._send_with_context_agentic(
+                messages=messages,
+                doc_context="",
+                session_id=None,
+                max_rounds=self.max_rounds,
+                timeout_mode=self.timeout_mode,
+                max_time=self.max_time
+            )
+
+            # 在回复前添加说明
+            prefix = "📋 知识库中未找到相关信息，已自动切换到代码排查模式：\n\n"
+
+            return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
+
+        except Exception as e:
+            logger.error(f"切换到 Operations 模式失败: {e}", exc_info=True)
+            return (
+                "抱歉，在知识库中未找到相关信息，且代码排查模式启动失败。",
+                {"mode": "rag", "fallback": "failed", "error": str(e)}
+            )
+
     def _send_with_context_standard(
         self,
         messages: List[Message],
@@ -2823,6 +2910,27 @@ class AnthropicProvider(AIProvider):
             (reply_text, metadata) 元组
             metadata 包含 doc_count（检索到的文档数）等
         """
+        # 检查文档上下文是否有有效文档（无有效文档时降级）
+        # 只在首次调用时检查（_refusal_retry=False），避免 refusal 重试后又降级
+        if not _refusal_retry:
+            # 统计文档数：doc_context 中每个 "## " 开头表示一篇文档
+            doc_count = 0
+            if doc_context:
+                doc_count = doc_context.count("\n## ")
+                # 如果第一行就是 ##，需要额外加1
+                if doc_context.startswith("## "):
+                    doc_count += 1
+
+            # 文档数为 0 或 doc_context 为空，尝试降级到代码排查模式
+            if doc_count == 0:
+                logger.info("RAG 模式：未检索到相关文档（doc_count=0），尝试降级到代码排查模式")
+                user_message = self._extract_last_user_text(messages)
+                return self._fallback_to_operations(
+                    messages=messages,
+                    user_message=user_message,
+                    reason="no_docs_retrieved"
+                )
+
         # 在 try 之外初始化：except 分支要拿它打请求体骨架，
         # 若定义在 try 内部，转换阶段就抛异常时这个名字还不存在。
         api_messages: List[Dict[str, Any]] = []
@@ -2893,12 +3001,25 @@ class AnthropicProvider(AIProvider):
                             messages, truncated_context, session_id, _refusal_retry=True
                         )
 
-                # 重试后仍 refusal 或无文档可截断：发送告警并返回
+                # 重试后仍 refusal：尝试降级到代码排查模式
+                logger.warning("RAG 模式 refusal 重试后仍失败，尝试降级到代码排查模式")
+                user_message = self._extract_last_user_text(messages)
+                fallback_result = self._fallback_to_operations(
+                    messages=messages,
+                    user_message=user_message[:200],
+                    reason="refusal_after_retry"
+                )
+
+                # 如果降级成功（metadata 中没有 error），直接返回
+                if "error" not in fallback_result[1]:
+                    return fallback_result
+
+                # 降级失败，发送告警并返回原错误信息
                 self._send_refusal_alert(
                     mode="rag",
                     round_num=1,  # RAG 模式没有多轮
                     input_tokens=response.usage.input_tokens,
-                    query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                    query=user_message[:200] if messages else "未知",
                     response=response
                 )
 
