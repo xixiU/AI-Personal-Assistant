@@ -2806,6 +2806,66 @@ class AnthropicProvider(AIProvider):
             logger.error(f"运维工具 {tool_name} 执行异常: {e}", exc_info=True)
             return {"success": False, "error": str(e), "data": None}
 
+    def _should_fallback_to_operations(
+        self,
+        user_question: str,
+        ai_answer: str,
+        doc_count: int
+    ) -> bool:
+        """
+        判断 RAG 回答是否需要降级到代码排查模式
+
+        使用 AI 子调用判断回答质量：如果 AI 基于文档的回答明确表示无法解决问题
+        （如"文档中没有相关信息"、"无法定位"等），则判定为需要降级。
+
+        Args:
+            user_question: 用户问题
+            ai_answer: AI 基于文档的回答
+            doc_count: 使用的文档数量
+
+        Returns:
+            True 表示需要降级到代码排查
+        """
+        if doc_count == 0:
+            return True
+
+        # 使用 AI 子调用判断回答质量
+        prompt = f"""你是一个回答质量评估专家。请判断以下 AI 回答是否有效解决了用户的问题。
+
+用户问题：
+{user_question}
+
+AI 回答：
+{ai_answer}
+
+判断标准：
+- 如果回答明确表示"文档中没有相关信息"、"无法定位"、"暂无解决方案"等，则判定为【无效】
+- 如果回答提供了具体的解决方案、原因分析、或有价值的信息，则判定为【有效】
+- 如果回答建议"查看代码"、"需要排查代码"、"建议代码审查"，则判定为【无效】
+
+请只输出以下两个词之一：
+- 有效
+- 无效
+"""
+
+        try:
+            response = self.client.messages.create(
+                model=self.model,
+                max_tokens=10,
+                temperature=0,
+                messages=[{"role": "user", "content": prompt}]
+            )
+
+            result = response.content[0].text.strip()
+            logger.info(f"RAG 回答质量评估: {result}")
+
+            return "无效" in result
+
+        except Exception as e:
+            logger.error(f"回答质量评估失败: {e}")
+            # 评估失败时保守策略：不降级
+            return False
+
     def _fallback_to_operations(
         self,
         messages: List[Message],
@@ -3054,6 +3114,21 @@ class AnthropicProvider(AIProvider):
                 # 如果第一行就是 ##，需要额外加1
                 if doc_context.startswith("## "):
                     doc_count += 1
+
+            # 判断是否需要降级到代码排查（只在首次调用时检查）
+            if not _refusal_retry:
+                user_message = self._extract_last_user_text(messages)
+                if self._should_fallback_to_operations(
+                    user_question=user_message,
+                    ai_answer=reply,
+                    doc_count=doc_count
+                ):
+                    logger.info("RAG 回答质量不足，降级到代码排查模式")
+                    return self._fallback_to_operations(
+                        messages=messages,
+                        user_message=user_message,
+                        reason="answer_quality_insufficient"
+                    )
 
             metadata = {
                 "mode": "rag",
