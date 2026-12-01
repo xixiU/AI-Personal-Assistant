@@ -1753,27 +1753,144 @@ class AnthropicProvider(AIProvider):
 
                 # 处理 refusal 响应（输入过大或触发安全过滤）
                 if response.stop_reason == "refusal":
-                    logger.warning(f"Claude 拒绝响应（refusal），可能是输入过大或触发安全过滤，round={round_num}")
-
-                    # 发送告警通知
-                    self._send_refusal_alert(
-                        mode="agentic",
-                        round_num=round_num,
-                        input_tokens=response.usage.input_tokens,
-                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                        response=response
+                    logger.warning(
+                        f"Agentic 模式 Claude 拒绝响应（refusal），round={round_num}, "
+                        f"input_tokens={response.usage.input_tokens}"
                     )
 
+                    # 首次 refusal 且有文档：尝试减少文档后重试
+                    if round_num == 1 and doc_context:
+                        logger.info("Agentic 模式 refusal，尝试减少文档数量后重试")
+
+                        # 截断文档上下文（只保留前 2 篇）
+                        truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
+
+                        if truncated_context and truncated_context != doc_context:
+                            logger.info("已截取前 2 篇文档，重新构建 system prompt 并继续")
+
+                            # 重新构建 system prompt（使用截断后的文档）
+                            system_parts_retry = list(system_parts[:])  # 复制基础部分
+                            # 找到文档注入的位置并替换
+                            # system_parts 在第 1492-1668 行构建，文档在第 1670-1672 行注入
+                            # 我们需要重建整个 system prompt
+                            system_parts_new = [
+                                "你是一个问题排查助手，帮助交付、运维人员分析日志和现象，找出问题原因，"
+                                "并给出他们能照着做的处理步骤。",
+                                "",
+                                "【重要】当用户消息里包含图片时，你能完整看到图片内容（包括截图中的日志文字、报错信息、代码片段等）。"
+                                "不要说'看不到图片'或'图片被省略'——你能看到，请直接分析图片里的内容。",
+                            ]
+                            # 追加排查指引等内容（从 system_parts 中提取，跳过文档部分）
+                            # 由于 system_parts 已经包含完整内容，我们直接重建更简单
+                            # 获取原 system_prompt 中不包含 doc_context 的部分
+                            original_system = system_prompt
+                            if doc_context in original_system:
+                                # 移除旧文档，插入新文档
+                                system_prompt_new = original_system.replace(doc_context, truncated_context)
+                            else:
+                                system_prompt_new = original_system
+
+                            # 重新发送请求
+                            response_retry, error_result_retry = self._call_with_retry(
+                                mode="Agentic",
+                                model=self.model,
+                                max_tokens=4096,
+                                system=system_prompt_new,
+                                messages=api_messages,
+                                tools=tools_schema,
+                            )
+
+                            # 重试失败，返回错误
+                            if error_result_retry:
+                                logger.error("Agentic 模式 refusal 重试后仍失败（通用错误）")
+                                return error_result_retry
+
+                            # 检查重试结果
+                            if response_retry.stop_reason == "refusal":
+                                logger.warning(
+                                    f"Agentic 模式 refusal 重试后仍 refusal, "
+                                    f"input_tokens={response_retry.usage.input_tokens}"
+                                )
+                                # 重试后仍 refusal，发送告警并返回
+                                self._send_refusal_alert(
+                                    mode="agentic",
+                                    round_num=round_num,
+                                    input_tokens=response_retry.usage.input_tokens,
+                                    query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                                    response=response_retry
+                                )
+                                return (
+                                    "抱歉，当前分析内容过大，即使减少文档后仍无法处理，请尝试：\n"
+                                    "1. 提供更具体的问题描述\n"
+                                    "2. 缩小代码搜索范围（如指定文件路径）\n"
+                                    "3. 减少日志文件大小或使用更精确的关键词",
+                                    {
+                                        "mode": "agentic",
+                                        "error": "refusal",
+                                        "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response_retry.usage.input_tokens}, retried=true"
+                                    }
+                                )
+
+                            # 重试成功，使用新响应继续
+                            logger.info(
+                                f"Agentic 模式 refusal 重试成功: stop_reason={response_retry.stop_reason}, "
+                                f"tokens(input:{response_retry.usage.input_tokens}, output:{response_retry.usage.output_tokens})"
+                            )
+                            response = response_retry
+                            system_prompt = system_prompt_new  # 更新 system prompt 供后续轮次使用
+                            # 继续处理响应（不要 return，让代码继续执行到下面的正常流程）
+
+                        else:
+                            # 文档已经很少或无法截断，直接返回错误
+                            logger.warning("Agentic 模式 refusal，但文档已经很少，无法进一步截断")
+                            self._send_refusal_alert(
+                                mode="agentic",
+                                round_num=round_num,
+                                input_tokens=response.usage.input_tokens,
+                                query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                                response=response
+                            )
+                            return (
+                                "抱歉，当前分析内容过大，请尝试：\n"
+                                "1. 提供更具体的问题描述\n"
+                                "2. 缩小代码搜索范围（如指定文件路径）\n"
+                                "3. 减少日志文件大小或使用更精确的关键词",
+                                {
+                                    "mode": "agentic",
+                                    "error": "refusal",
+                                    "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}, no_docs_to_truncate=true"
+                                }
+                            )
+                    else:
+                        # 非首轮 refusal 或无文档可截断，直接返回错误
+                        logger.warning(f"Agentic 模式 refusal（round={round_num}），无法重试")
+                        self._send_refusal_alert(
+                            mode="agentic",
+                            round_num=round_num,
+                            input_tokens=response.usage.input_tokens,
+                            query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                            response=response
+                        )
+                        return (
+                            "抱歉，当前分析内容过大，请尝试：\n"
+                            "1. 提供更具体的问题描述\n"
+                            "2. 缩小代码搜索范围（如指定文件路径）\n"
+                            "3. 减少日志文件大小或使用更精确的关键词",
+                            {
+                                "mode": "agentic",
+                                "error": "refusal",
+                                "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
+                            }
+                        )
+
+                # refusal 处理完毕，检查是否还是 refusal（重试成功的情况会继续执行）
+                if response.stop_reason == "refusal":
+                    # 这个分支理论上走不到（上面已经处理了所有 refusal 情况）
+                    # 但为了安全起见，仍然保留一个兜底
+                    logger.error(f"Agentic 模式 refusal 未被正确处理，这不应该发生")
                     return (
-                        "抱歉，当前分析内容过大，请尝试：\n"
-                        "1. 提供更具体的问题描述\n"
-                        "2. 缩小代码搜索范围（如指定文件路径）\n"
-                        "3. 减少日志文件大小或使用更精确的关键词",
-                        {
-                            "mode": "agentic",
-                            "error": "refusal",
-                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
-                        }
+                        "抱歉，遇到未预期的错误，请稍后重试",
+                        {"mode": "agentic", "error": "refusal", "error_detail": "unexpected_refusal_fallthrough"}
                     )
 
                 # 收集本轮的 assistant 消息内容（顺带剔除会让下一轮 400 的空 text block）
