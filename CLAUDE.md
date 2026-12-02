@@ -42,6 +42,26 @@
 - 飞书 webhook 事件加密验证
 - 敏感配置使用环境变量
 
+### 飞书集成规范 ⚠️
+
+**重要**：本项目是**通用框架**，支持自定义飞书环境，不与官方飞书绑定。
+
+#### 强制规则
+1. ❌ **禁止硬编码官方飞书 API 地址**（如 `https://open.feishu.cn`）
+2. ✅ **必须使用配置中的 `base_url`**
+3. ✅ 所有飞书 API 调用都要通过 `self.base_url` 或从配置读取
+4. ✅ 飞书文档、多维表格、消息等 API 都要支持自定义环境
+
+#### 配置读取示例
+```python
+# ✅ 正确：从配置读取
+base_url = self.base_url  # 或 config["bot_api"]["base_url"]
+url = f"{base_url}/open-apis/im/v1/messages"
+
+# ❌ 错误：硬编码官方地址
+url = "https://open.feishu.cn/open-apis/im/v1/messages"
+```
+
 ## 项目结构
 
 ```
@@ -122,4 +142,4 @@ docker logs -f ai-assistant-gpu
 
 ---
 
-**最后更新**: 2026-11-23
+**最后更新**: 2026-12-02
