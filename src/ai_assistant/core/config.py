@@ -134,6 +134,9 @@ class Config:
     # 系统管理路径
     system_admin_path: str = "/admin"  # 管理员入口路径
 
+    # 工单插件配置
+    ticket_plugin: Optional[Dict[str, Any]] = None  # 工单插件配置（enabled, plugin_type, feishu_bitable 等）
+
     def __post_init__(self):
         """初始化后处理"""
         if self.adapters is None:
@@ -342,6 +345,10 @@ class Config:
         # 解析前端 URL
         if "frontend_url" in data:
             config.frontend_url = data["frontend_url"]
+
+        # 解析工单插件配置
+        if "ticket_plugin" in data:
+            config.ticket_plugin = data["ticket_plugin"]
 
         # 解析系统配置中的 admin_path
         if "system" in data and "admin_path" in data["system"]:

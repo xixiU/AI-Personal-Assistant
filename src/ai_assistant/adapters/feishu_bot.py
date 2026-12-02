@@ -104,6 +104,9 @@ class FeishuBotAdapter(IMAdapter):
                 logger.info("工单插件未配置")
                 return None
 
+            # 增加详细日志
+            logger.debug(f"工单插件配置读取成功: enabled={ticket_config.get('enabled')}, plugin_type={ticket_config.get('plugin_type')}")
+
             # 加载插件
             from ai_assistant.plugins.ticket_plugin_loader import TicketPluginLoader
 
@@ -114,10 +117,13 @@ class FeishuBotAdapter(IMAdapter):
                 feishu_config.setdefault("app_secret", self.app_secret)
                 feishu_config.setdefault("base_url", self.base_url)
                 ticket_config["feishu_bitable"] = feishu_config
+                logger.debug(f"注入飞书凭证: app_id={self.app_id}, base_url={self.base_url}")
 
             self._ticket_plugin = TicketPluginLoader.load_plugin(ticket_config)
             if self._ticket_plugin:
                 logger.info(f"工单插件加载成功: {self._ticket_plugin.get_name()}")
+            else:
+                logger.warning("工单插件加载失败：TicketPluginLoader.load_plugin() 返回 None")
             return self._ticket_plugin
 
         except Exception as e:
