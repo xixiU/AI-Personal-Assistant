@@ -1901,14 +1901,13 @@ class FeishuBotAdapter(IMAdapter):
             if not record_id:
                 logger.warning(f"⚠️ record_id not found in cache for message_id={message_id}, trying API fallback...")
                 try:
-                    from ai_assistant.core.chat_history import ChatHistoryManager
-                    history_mgr = ChatHistoryManager(
-                        history_dir="data/chat_history",
-                        db_manager=self.assistant.db_manager  # 启用双写
-                    )
+                    # 使用已有实例，避免重复初始化
+                    if not self.chat_history_manager:
+                        logger.error("对话历史管理器未初始化")
+                        continue
 
                     # 优先通过 message_id 精确查找
-                    record_id = history_mgr.find_record_by_message_id(message_id, source="feishu")
+                    record_id = self.chat_history_manager.find_record_by_message_id(message_id, source="feishu")
 
                     if record_id:
                         logger.info(f"✅ Found record_id={record_id} via message_id lookup")
