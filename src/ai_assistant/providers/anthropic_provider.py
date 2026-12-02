@@ -1793,12 +1793,20 @@ class AnthropicProvider(AIProvider):
                 if error_result:
                     return error_result
 
+                # 记录本轮开始时间
+                round_start = time.time()
+
                 # input_tokens 必须跟着打：兼容网关常把它回成 0 或固定小值
                 # （现场 3442 字符提问 + 长 system prompt 却报 input:4），
                 # 这时 token 数不可信，排查要改看请求体骨架里的字符数。
+
+                # 计算本轮耗时
+                elapsed_ms = int((time.time() - round_start) * 1000)
+
                 logger.info(
                     f"Claude 响应: stop_reason={response.stop_reason}, "
-                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
+                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
+                    f"elapsed={elapsed_ms}ms"
                 )
 
                 # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
@@ -2405,6 +2413,9 @@ class AnthropicProvider(AIProvider):
                 logger.debug(f"请求体骨架(round={round_num}): {describe_api_messages(api_messages)}")
 
             try:
+                # 记录本轮开始时间
+                round_start = time.time()
+
                 # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
                 response, error_result = self._call_with_retry(
                     mode="Operations",
@@ -2420,9 +2431,13 @@ class AnthropicProvider(AIProvider):
                 if error_result:
                     return error_result
 
+                # 计算本轮耗时
+                elapsed_ms = int((time.time() - round_start) * 1000)
+
                 logger.info(
                     f"Claude 响应: stop_reason={response.stop_reason}, "
-                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
+                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
+                    f"elapsed={elapsed_ms}ms"
                 )
 
                 # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
