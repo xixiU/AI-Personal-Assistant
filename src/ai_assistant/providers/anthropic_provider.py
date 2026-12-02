@@ -1893,8 +1893,10 @@ class AnthropicProvider(AIProvider):
                             tool_use = futures[future]
                             tool_name = tool_use.name
                             tool_input = tool_use.input
+                            tool_start = time.time()
                             try:
                                 result = future.result(timeout=30)
+                                tool_elapsed = int((time.time() - tool_start) * 1000)
                                 result_str = json.dumps(result, ensure_ascii=False)
 
                                 # === 限制工具结果大小，避免超限 ===
@@ -1923,7 +1925,7 @@ class AnthropicProvider(AIProvider):
                                     "tool_use_id": tool_use.id,
                                     "content": result_str
                                 })
-                                logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符")
+                                logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符, elapsed={tool_elapsed}ms")
                             except Exception as e:
                                 logger.error(f"并行工具 {tool_name} 失败: {e}")
                                 tool_results.append({
@@ -1946,7 +1948,9 @@ class AnthropicProvider(AIProvider):
                             logger.info(f"执行工具: {tool_name}({tool_input})")
 
                         try:
+                            tool_start = time.time()
                             result = self._execute_tool(tool_name, tool_input, log_tools=log_tools)
+                            tool_elapsed = int((time.time() - tool_start) * 1000)
                             result_str = json.dumps(result, ensure_ascii=False)
 
                             # === 限制工具结果大小，避免超限 ===
@@ -1979,7 +1983,7 @@ class AnthropicProvider(AIProvider):
                             # 只打规模和摘要：这里曾把 6677 字符的 Java 源码整段
                             # 打进日志，既违反「不记录完整内容」，也把流程日志冲没了。
                             # 与并行分支保持一致（原先并行只打长度、串行打全文）。
-                            logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符")
+                            logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符, elapsed={tool_elapsed}ms")
                             if not is_log_tool:
                                 # summarize_obj 对 80 字符内的单行字符串原样透传，日志命中行会整行落盘
                                 logger.debug("工具 {} 结果: {}", tool_name, summarize_obj(result))
