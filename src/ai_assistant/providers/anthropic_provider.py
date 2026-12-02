@@ -2570,7 +2570,7 @@ class AnthropicProvider(AIProvider):
                             "content": result_str
                         })
                         # 只打规模和摘要，不打全文（运维工具会回传整段远端日志）
-                        logger.info(f"运维工具 {tool_name} 完成: {len(result_str)} 字符")
+                        logger.info(f"运维工具 {tool_name} 完成: {len(result_str)} 字符, elapsed={tool_elapsed}ms")
                         logger.debug("运维工具 {} 结果: {}", tool_name, summarize_obj(result))
 
                     except Exception as e:
