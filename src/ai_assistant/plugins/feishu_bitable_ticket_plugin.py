@@ -420,9 +420,13 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             if not record_id:
                 return False, "创建工单失败，请稍后再试"
 
-            # 5. 返回工单记录链接（格式1：base + table + record）
-            ticket_url = f"{self.domain}/base/{self.base_id}?table={self.table_id}&record={record_id}"
-            return True, ticket_url
+            # 5. 返回成功信息（包含工单编号和提示）
+            message = (
+                f"工单创建成功（工单编号：{record_id}）\n\n"
+                f"问题描述：{user_question[:100]}{'...' if len(user_question) > 100 else ''}\n\n"
+                f"您将收到飞书多维表格的通知，点击通知中的链接可查看详情。"
+            )
+            return True, message
 
         except Exception as e:
             logger.error(f"创建工单失败: {e}", exc_info=True)

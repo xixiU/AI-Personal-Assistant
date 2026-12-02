@@ -207,8 +207,8 @@ class FeishuBotAdapter(IMAdapter):
         """
         try:
             if success:
-                # 成功：发送工单链接
-                content = f"✅ 工单创建成功\n\n📋 工单详情：\n{result}\n\n请点击链接查看完整信息"
+                # result 现在是提示信息，不是 URL
+                content = f"✅ {result}"
             else:
                 # 失败：发送错误信息
                 content = f"❌ 工单创建失败\n\n错误信息：{result}\n\n请联系管理员或稍后重试"
