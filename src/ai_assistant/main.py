@@ -2085,6 +2085,7 @@ class AIAssistant:
             payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text,
                 message_id="placeholder",
+                record_id=record_id,  # 传递 record_id 用于转工单
                 elapsed_time=elapsed_time,
                 tool_rounds=tool_rounds,
                 doc_count=doc_count,

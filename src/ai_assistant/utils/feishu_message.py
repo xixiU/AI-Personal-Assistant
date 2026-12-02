@@ -58,32 +58,44 @@ class FeishuMessageBuilder:
         })
         return self
 
-    def add_feedback_buttons(self, message_id: str = None) -> "FeishuMessageBuilder":
+    def add_feedback_buttons(self, message_id: str = None, record_id: str = None) -> "FeishuMessageBuilder":
         """
-        添加反馈按钮（赞同/不准确）
+        添加反馈按钮（赞同/不准确/转工单）
 
         Args:
             message_id: 消息 ID（已废弃，保留参数向后兼容）
+            record_id: 对话历史记录 ID（用于转工单）
 
         Returns:
             self，支持链式调用
         """
+        actions = [
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "👍 赞同"},
+                "type": "default",
+                "value": {"feedback_type": "like"}
+            },
+            {
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "👎 不准确"},
+                "type": "default",
+                "value": {"feedback_type": "dislike"}
+            }
+        ]
+
+        # 如果提供了 record_id，添加"转工单"按钮
+        if record_id:
+            actions.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": "📋 转工单"},
+                "type": "primary",
+                "value": {"action": "create_ticket", "record_id": record_id}
+            })
+
         self._elements.append({
             "tag": "action",
-            "actions": [
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "👍 赞同"},
-                    "type": "default",
-                    "value": {"feedback_type": "like"}
-                },
-                {
-                    "tag": "button",
-                    "text": {"tag": "plain_text", "content": "👎 不准确"},
-                    "type": "default",
-                    "value": {"feedback_type": "dislike"}
-                }
-            ]
+            "actions": actions
         })
         return self
 
@@ -224,6 +236,7 @@ class FeishuMessageBuilder:
         title: str = "🤖 AI 助手回复",
         template: str = "blue",
         message_id: Optional[str] = None,
+        record_id: Optional[str] = None,
         elapsed_time: Optional[float] = None,
         tool_rounds: Optional[int] = None,
         doc_count: Optional[int] = None,
@@ -238,6 +251,7 @@ class FeishuMessageBuilder:
             title: 卡片标题
             template: 卡片头部颜色
             message_id: 消息 ID，如果提供则自动添加反馈按钮
+            record_id: 对话历史记录 ID（用于转工单）
             elapsed_time: 回复耗时（秒）
             tool_rounds: 工具调用轮数（Agentic 模式）
             doc_count: 阅读文档数量（RAG 模式）
@@ -285,7 +299,7 @@ class FeishuMessageBuilder:
 
         # 添加反馈按钮（如果提供了 message_id）
         if message_id:
-            builder.add_feedback_buttons(message_id)
+            builder.add_feedback_buttons(message_id, record_id)
 
         # 构建底部信息
         note_parts = [f"⏱️ 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"]
