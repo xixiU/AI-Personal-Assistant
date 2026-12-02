@@ -210,9 +210,10 @@ class FeishuBotAdapter(IMAdapter):
                 # 失败：发送错误信息
                 content = f"❌ 工单创建失败\n\n错误信息：{result}\n\n请联系管理员或稍后重试"
 
-            # 构建私信消息
+            # 构建私信消息（参考飞书 API 正确格式）
             token = self.get_tenant_access_token()
             url = f"{self.base_url}/open-apis/im/v1/messages"
+            params = {"receive_id_type": "open_id"}
             headers = {
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json",
@@ -223,7 +224,7 @@ class FeishuBotAdapter(IMAdapter):
                 "content": json.dumps({"text": content}),
             }
 
-            response = requests.post(url, headers=headers, json=payload, timeout=10)
+            response = requests.post(url, headers=headers, params=params, json=payload, timeout=10)
             response.raise_for_status()
             result_data = response.json()
 
