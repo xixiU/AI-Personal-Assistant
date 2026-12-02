@@ -82,6 +82,48 @@ class FeishuBotAdapter(IMAdapter):
         self.feedback_manager_ref = None
         self.assistant = None  # AIAssistant 实例引用
 
+        # 工单插件（延迟加载）
+        self._ticket_plugin = None
+        self._ticket_plugin_loaded = False
+
+    def _load_ticket_plugin(self):
+        """延迟加载工单插件（避免循环导入）"""
+        if self._ticket_plugin_loaded:
+            return self._ticket_plugin
+
+        self._ticket_plugin_loaded = True
+
+        try:
+            # 获取插件配置
+            if not self.assistant or not hasattr(self.assistant, 'config'):
+                logger.warning("无法加载工单插件：assistant 或 config 未设置")
+                return None
+
+            ticket_config = getattr(self.assistant.config, 'ticket_plugin', None)
+            if not ticket_config:
+                logger.info("工单插件未配置")
+                return None
+
+            # 加载插件
+            from ai_assistant.plugins.ticket_plugin_loader import TicketPluginLoader
+
+            # 注入飞书凭证（避免配置重复）
+            if ticket_config.get("plugin_type") == "feishu_bitable":
+                feishu_config = ticket_config.get("feishu_bitable", {})
+                feishu_config.setdefault("app_id", self.app_id)
+                feishu_config.setdefault("app_secret", self.app_secret)
+                feishu_config.setdefault("base_url", self.base_url)
+                ticket_config["feishu_bitable"] = feishu_config
+
+            self._ticket_plugin = TicketPluginLoader.load_plugin(ticket_config)
+            if self._ticket_plugin:
+                logger.info(f"工单插件加载成功: {self._ticket_plugin.get_name()}")
+            return self._ticket_plugin
+
+        except Exception as e:
+            logger.error(f"加载工单插件失败: {e}", exc_info=True)
+            return None
+
     def cache_message_record(self, message_id: str, record_id: str):
         """
         缓存飞书消息 ID 到 record_id 的映射
@@ -736,6 +778,39 @@ class FeishuBotAdapter(IMAdapter):
                 return None
         except Exception as e:
             logger.error(f"获取用户信息异常: {e}", exc_info=True)
+            return None
+
+    def get_chat_info(self, chat_id: str) -> Optional[Dict[str, Any]]:
+        """
+        获取群聊信息（用于获取群名）
+
+        Args:
+            chat_id: 群聊 ID
+
+        Returns:
+            群聊信息字典，包含 name 等字段，失败返回 None
+        """
+        if not chat_id:
+            return None
+
+        try:
+            token = self.get_tenant_access_token()
+            url = f"{self.base_url}/open-apis/im/v1/chats/{chat_id}"
+            headers = {"Authorization": f"Bearer {token}"}
+            response = requests.get(url, headers=headers, timeout=10)
+            result = response.json()
+
+            if result.get("code") == 0:
+                chat_data = result.get("data", {})
+                logger.debug(f"获取群聊信息成功: chat_id={chat_id[:8]}..., name={chat_data.get('name')}")
+                return chat_data
+            else:
+                logger.warning(
+                    f"获取群聊信息失败: code={result.get('code')}, msg={result.get('msg')}"
+                )
+                return None
+        except Exception as e:
+            logger.error(f"获取群聊信息异常: {e}", exc_info=True)
             return None
 
     def _decrypt(self, encrypt_str: str) -> Dict[str, Any]:
@@ -1405,6 +1480,7 @@ class FeishuBotAdapter(IMAdapter):
             payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text,
                 message_id="placeholder",
+                record_id=record_id,
                 elapsed_time=elapsed_time,
                 tool_rounds=tool_rounds,
                 doc_count=doc_count,
@@ -1511,6 +1587,7 @@ class FeishuBotAdapter(IMAdapter):
                 original_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
+                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
@@ -1531,6 +1608,70 @@ class FeishuBotAdapter(IMAdapter):
                 # 返回原始卡片（飞书会用它替换表单卡片）
                 logger.info(f"✅ Canceled dislike feedback for record_id={record_id}")
                 return original_card
+
+            # ===== 分支 0.5: 转工单 =====
+            if action_value.get("action") == "create_ticket":
+                record_id = action_value.get("record_id")
+                if not record_id:
+                    logger.warning("⚠️ create_ticket missing record_id")
+                    return {"toast": {"type": "error", "content": "暂无法创建工单，请稍后再试"}}
+
+                # 加载工单插件
+                ticket_plugin = self._load_ticket_plugin()
+                if not ticket_plugin:
+                    return {"toast": {"type": "error", "content": "工单功能未启用"}}
+
+                # 查询对话历史
+                from ai_assistant.core.chat_history import ChatHistoryManager
+                chat_history_mgr = ChatHistoryManager(
+                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
+                    db_manager=self.assistant.db_manager  # 启用双写
+                )
+                history_record = chat_history_mgr.get_record_by_id(record_id)
+
+                if not history_record:
+                    return {"toast": {"type": "error", "content": "无法找到原始消息"}}
+
+                # 获取用户问题和附件
+                user_question = history_record.get("query", "")
+                images = history_record.get("images", [])
+                log_files = history_record.get("log_files", [])
+
+                # 获取群名和用户名
+                chat_name = None
+                if chat_id:
+                    # 获取群信息
+                    chat_info = self.get_chat_info(chat_id)
+                    if chat_info:
+                        chat_name = chat_info.get("name")
+
+                # 创建工单
+                success, result = ticket_plugin.create_ticket(
+                    user_question=user_question,
+                    chat_name=chat_name,
+                    user_name=user_name,
+                    images=images,
+                    log_files=log_files,
+                    ai_provider=self.assistant.ai_provider if hasattr(self.assistant, 'ai_provider') else None,
+                )
+
+                # 返回结果
+                if success:
+                    logger.info(f"✅ Ticket created: {result}")
+                    return {
+                        "toast": {
+                            "type": "success",
+                            "content": f"工单创建成功，点击查看：{result}"
+                        }
+                    }
+                else:
+                    logger.error(f"❌ Ticket creation failed: {result}")
+                    return {
+                        "toast": {
+                            "type": "error",
+                            "content": f"工单创建失败：{result}"
+                        }
+                    }
 
             # ===== 分支 1: 确认点踩（降级方案，不填写文字） =====
             if action_value.get("action") == "confirm_dislike_feedback":
@@ -1579,6 +1720,7 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
+                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
@@ -1651,6 +1793,7 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
+                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
@@ -1760,6 +1903,7 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
+                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
