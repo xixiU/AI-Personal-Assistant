@@ -3096,6 +3096,9 @@ AI 回答：
 
             system_prompt = "\n\n".join(system_parts)
 
+            # 记录调用开始时间
+            call_start = time.time()
+
             # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
             response, error_result = self._call_with_retry(
                 mode="RAG",
@@ -3109,6 +3112,9 @@ AI 回答：
             # 如果重试后仍失败（timeout/connection），直接返回
             if error_result:
                 return error_result
+
+            # 计算耗时
+            elapsed_ms = int((time.time() - call_start) * 1000)
 
             # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
             if response.stop_reason == "refusal":
@@ -3158,6 +3164,7 @@ AI 回答：
             logger.info(
                 f"Claude 回复已接收: {len(reply)} 字符, "
                 f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
+                f"elapsed={elapsed_ms}ms, "
                 f"preview={reply[:100]!r}"
             )
 
