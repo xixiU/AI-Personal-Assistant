@@ -1090,8 +1090,52 @@ class AIProvider(ABC):
                                     elif "file_path" in c.data:
                                         images.append(c.data["file_path"])
                                         logger.debug(f"[附件提取] 提取图片路径（file_path）: {c.data['file_path']}")
+                                    elif "data" in c.data and "media_type" in c.data:
+                                        # Base64 图片数据，需要保存到文件
+                                        try:
+                                            import base64
+                                            import os
+                                            from datetime import datetime as dt
+
+                                            image_data = c.data["data"]
+                                            media_type = c.data["media_type"]
+
+                                            # 确定文件扩展名
+                                            ext = "jpg"
+                                            if "png" in media_type.lower():
+                                                ext = "png"
+                                            elif "gif" in media_type.lower():
+                                                ext = "gif"
+                                            elif "webp" in media_type.lower():
+                                                ext = "webp"
+
+                                            # 生成文件名
+                                            timestamp = dt.now().strftime("%Y%m%d_%H%M%S_%f")
+                                            filename = f"image_{timestamp}_{i}.{ext}"
+
+                                            # 保存到临时目录
+                                            save_dir = "data/temp_images"
+                                            os.makedirs(save_dir, exist_ok=True)
+                                            file_path = os.path.join(save_dir, filename)
+
+                                            # 写入文件
+                                            if isinstance(image_data, str):
+                                                # base64 字符串
+                                                image_bytes = base64.b64decode(image_data)
+                                            else:
+                                                # 已经是 bytes
+                                                image_bytes = image_data
+
+                                            with open(file_path, 'wb') as f:
+                                                f.write(image_bytes)
+
+                                            images.append(file_path)
+                                            logger.info(f"[附件保存] Base64 图片已保存到文件: {file_path}, size={len(image_bytes)} bytes")
+
+                                        except Exception as e:
+                                            logger.error(f"[附件保存] Base64 图片保存失败: {e}", exc_info=True)
                                     else:
-                                        logger.warning(f"[附件提取] 图片 data 是 dict 但无 path/file_path 字段: keys={list(c.data.keys())}")
+                                        logger.warning(f"[附件提取] 图片 data 是 dict 但无 path/file_path/data 字段: keys={list(c.data.keys())}")
                                 elif isinstance(c.data, str):
                                     # 如果 data 直接是字符串路径
                                     if c.data.startswith('/') or c.data.startswith('.') or '\\' in c.data:
