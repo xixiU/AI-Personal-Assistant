@@ -161,12 +161,15 @@ class FeishuBotAdapter(IMAdapter):
 
             # 3. 获取用户问题和附件
             user_question = history_record.get("query", "")
-            images = history_record.get("images", [])
-            log_files = history_record.get("log_files", [])
+
+            # 从 metadata 中提取附件信息
+            metadata = history_record.get("metadata", {})
+            images = metadata.get("images", []) if metadata else []
+            log_files = metadata.get("log_files", []) if metadata else []
 
             # 增加调试日志（排查附件问题）
-            logger.debug(f"工单附件信息: record_id={record_id}, images={images}, log_files={log_files}")
-            logger.info(f"准备创建工单: 图片数={len(images)}, 日志文件数={len(log_files)}")
+            logger.debug(f"工单附件信息: record_id={record_id}, metadata={metadata}")
+            logger.info(f"准备创建工单: 用户问题长度={len(user_question)}, 图片数={len(images)}, 日志文件数={len(log_files)}")
 
             # 4. 获取群名
             chat_name = None

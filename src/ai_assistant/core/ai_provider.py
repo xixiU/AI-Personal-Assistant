@@ -1061,18 +1061,39 @@ class AIProvider(ABC):
             try:
                 # 提取最后一条用户消息作为 query
                 query = ""
+                images = []
+                log_files = []
                 for msg in reversed(messages):
                     if msg.role == "user":
                         query = " ".join(c.data for c in msg.content if c.type == "text")
+                        # 提取图片和日志文件信息
+                        for c in msg.content:
+                            if c.type == "image":
+                                # 图片数据通常是 dict，包含路径或 base64
+                                if isinstance(c.data, dict) and "path" in c.data:
+                                    images.append(c.data["path"])
+                            elif c.type == "log_file":
+                                # 日志文件数据包含路径
+                                if isinstance(c.data, dict) and "path" in c.data:
+                                    log_files.append(c.data["path"])
                         break
+
                 if query:
+                    # 将附件信息添加到 metadata
+                    if images or log_files:
+                        if not metadata:
+                            metadata = {}
+                        metadata["images"] = images
+                        metadata["log_files"] = log_files
+                        logger.debug(f"保存对话历史附件信息: images={len(images)}, log_files={len(log_files)}")
+
                     record_id = self._chat_history.save(
                         session_id=session_id or "unknown",
                         query=query,
                         answer=reply,
                         latency_ms=int(duration * 1000),
                         source=source,
-                        metadata=metadata,  # 传递 metadata（包含 mode、tool_rounds 等）
+                        metadata=metadata,  # 传递 metadata（包含 mode、tool_rounds、images、log_files 等）
                         context_key=context_key,
                         chain_info=chain_info,
                         user_id=user_id,
