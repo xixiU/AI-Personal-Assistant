@@ -1072,9 +1072,14 @@ class AIProvider(ABC):
 
                 for msg in reversed(messages):
                     if msg.role == "user":
-                        query = " ".join(c.data for c in msg.content if c.type == "text")
+                        try:
+                            query = " ".join(c.data for c in msg.content if c.type == "text")
+                        except Exception as e:
+                            logger.error(f"[附件提取] 提取 query 失败: {e}", exc_info=True)
+                            query = ""
 
                         # 提取图片和日志文件信息
+                        try:
                         for i, c in enumerate(msg.content):
                             # 调试：记录每个 content block 的结构
                             logger.debug(f"[附件提取] Content block {i}: type={c.type}, data_type={type(c.data).__name__}, is_dict={isinstance(c.data, dict)}")
@@ -1152,6 +1157,8 @@ class AIProvider(ABC):
                                 elif isinstance(c.data, str):
                                     log_files.append(c.data)
                                     logger.debug(f"[附件提取] 提取日志文件路径（字符串）: {c.data}")
+                        except Exception as e:
+                            logger.error(f"[附件提取] 提取附件失败: {e}", exc_info=True)
                         break
 
                 if query:
