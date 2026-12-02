@@ -299,3 +299,33 @@ jwt:
   secret: "change_this_secret_key_in_production"  # JWT 密钥（生产环境请使用随机生成的长密钥）
   expires_in: 86400  # Token 过期时间（秒），默认 24 小时
 
+# 工单插件配置（飞书回复卡片"转工单"功能）
+ticket_plugin:
+  enabled: true  # 是否启用转工单功能
+  plugin_type: "feishu_bitable"  # 插件类型：feishu_bitable（飞书多维表格）
+
+  # 飞书多维表格插件配置
+  feishu_bitable:
+    # 飞书应用凭证（从 adapters.feishu.bot_api 自动继承，无需重复配置）
+    # app_id: "cli_xxx"
+    # app_secret: "xxx"
+    # base_url: "https://open.feishu.cn"
+
+    # 多维表格访问地址（用于生成工单详情链接）
+    domain: "https://your-feishu-domain.com"
+
+    # 多维表格标识（从表格 URL 中提取）
+    # 示例 URL：https://domain.com/base/basXXX?table=tblYYY&view=vewZZZ
+    base_id: "basXXXXXXXXXXXXXXXXXXXX"  # 多维表格 base_id
+    table_id: "tblXXXXXXXXXXXX"          # 多维表格 table_id
+    view_id: "vewXXXXXXXX"               # 默认视图 view_id
+
+    # 字段映射（多维表格字段名称，可根据实际表格调整）
+    field_mapping:
+      area: "所在区域"                    # 用户所在区域（AI 提取或群名）
+      case_or_keyword: "案号或时间段或关键词"  # 案件标识（AI 提取或用户问题）
+      description: "问题详细描述"          # 问题描述（AI 提取或用户问题）
+      version: "系统版本"                  # 系统版本号（AI 提取或"无"）
+      contact_person: "现场连线人"         # 联系人（用户名）
+      attachment: "附件"                   # 附件字段（图片、日志文件）
+
