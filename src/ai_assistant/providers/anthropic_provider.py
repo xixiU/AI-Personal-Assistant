@@ -950,7 +950,15 @@ class AnthropicProvider(AIProvider):
             )
             if not response.content:
                 raise ValueError(f"API 返回空 content: subcall={subcall}")
-            return _join_prefill(prefill, response.content[0].text)
+
+            # 过滤掉 ThinkingBlock，只保留 TextBlock
+            # Claude 5.5 启用 thinking 时，content 第一个元素可能是 ThinkingBlock
+            text_blocks = [block for block in response.content if hasattr(block, 'text')]
+
+            if not text_blocks:
+                raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
+
+            return _join_prefill(prefill, text_blocks[0].text)
         except Exception as e:
             if not prefill or len(messages) < 2:
                 raise
@@ -964,7 +972,14 @@ class AnthropicProvider(AIProvider):
             )
             if not response.content:
                 raise ValueError(f"API 重试后仍返回空 content: subcall={subcall}")
-            return response.content[0].text
+
+            # 重试时也要处理 ThinkingBlock
+            text_blocks = [block for block in response.content if hasattr(block, 'text')]
+
+            if not text_blocks:
+                raise ValueError(f"API 重试后返回的 content 中没有 TextBlock: subcall={subcall}")
+
+            return text_blocks[0].text
 
     def extract_keywords(self, query_text: str) -> KeywordExtractionResult:
         """
