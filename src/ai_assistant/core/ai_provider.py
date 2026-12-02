@@ -1080,11 +1080,11 @@ class AIProvider(ABC):
 
                         # 提取图片和日志文件信息
                         try:
-                        for i, c in enumerate(msg.content):
-                            # 调试：记录每个 content block 的结构
-                            logger.debug(f"[附件提取] Content block {i}: type={c.type}, data_type={type(c.data).__name__}, is_dict={isinstance(c.data, dict)}")
-                            if isinstance(c.data, dict):
-                                logger.debug(f"[附件提取] Content block {i} data keys: {list(c.data.keys())}")
+                            for i, c in enumerate(msg.content):
+                                # 调试：记录每个 content block 的结构
+                                logger.debug(f"[附件提取] Content block {i}: type={c.type}, data_type={type(c.data).__name__}, is_dict={isinstance(c.data, dict)}")
+                                if isinstance(c.data, dict):
+                                    logger.debug(f"[附件提取] Content block {i} data keys: {list(c.data.keys())}")
 
                             if c.type == "image":
                                 # 图片数据可能是 dict 包含 path，或者直接是路径字符串
