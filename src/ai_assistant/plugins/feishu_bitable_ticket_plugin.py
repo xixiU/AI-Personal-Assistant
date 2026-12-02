@@ -216,7 +216,9 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
 
     def _upload_file(self, file_path: str) -> Optional[str]:
         """
-        上传单个文件到飞书
+        上传单个文件到飞书，获取 file_token
+
+        参考：D:\source\awesome-script\feishu\multi-table\testMultiTableAccess.py
 
         Args:
             file_path: 本地文件路径
@@ -236,6 +238,8 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
                 return None
 
             file_size = path.stat().st_size
+
+            # 使用自定义飞书环境的 API 地址
             url = f"{self.base_url}/open-apis/drive/v1/medias/upload_all"
 
             with open(path, "rb") as f:
@@ -264,21 +268,24 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
                 return None
 
         except Exception as e:
-            logger.error(f"上传文件异常: {file_path}, {e}")
+            logger.error(f"上传文件异常: {file_path}, {e}", exc_info=True)
             return None
 
     def _upload_attachments(
         self, images: List[str], log_files: List[str]
     ) -> List[Dict[str, str]]:
         """
-        上传附件到飞书
+        上传附件到飞书，返回 file_token 列表
+
+        参考：D:\source\awesome-script\feishu\multi-table\testMultiTableAccess.py
+        附件字段格式：[{"file_token": "xxx"}, {"file_token": "yyy"}]
 
         Args:
             images: 图片文件路径列表
             log_files: 日志文件路径列表
 
         Returns:
-            附件 token 列表，格式: [{"file_token": "xxx"}]
+            附件 token 列表，格式: [{"file_token": "xxx"}, {"file_token": "yyy"}]
         """
         logger.info(f"开始上传附件: images={len(images)}, log_files={len(log_files)}")
         attachment_tokens = []
