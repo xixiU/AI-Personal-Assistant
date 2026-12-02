@@ -1063,19 +1063,51 @@ class AIProvider(ABC):
                 query = ""
                 images = []
                 log_files = []
+
+                # 调试：记录消息结构
+                if messages:
+                    last_msg = messages[-1] if messages else None
+                    if last_msg and hasattr(last_msg, 'role'):
+                        logger.debug(f"[附件提取] 最后一条消息: role={last_msg.role}, content_blocks={len(last_msg.content) if hasattr(last_msg, 'content') else 0}")
+
                 for msg in reversed(messages):
                     if msg.role == "user":
                         query = " ".join(c.data for c in msg.content if c.type == "text")
+
                         # 提取图片和日志文件信息
-                        for c in msg.content:
+                        for i, c in enumerate(msg.content):
+                            # 调试：记录每个 content block 的结构
+                            logger.debug(f"[附件提取] Content block {i}: type={c.type}, data_type={type(c.data).__name__}, is_dict={isinstance(c.data, dict)}")
+                            if isinstance(c.data, dict):
+                                logger.debug(f"[附件提取] Content block {i} data keys: {list(c.data.keys())}")
+
                             if c.type == "image":
-                                # 图片数据通常是 dict，包含路径或 base64
-                                if isinstance(c.data, dict) and "path" in c.data:
-                                    images.append(c.data["path"])
+                                # 图片数据可能是 dict 包含 path，或者直接是路径字符串
+                                if isinstance(c.data, dict):
+                                    if "path" in c.data:
+                                        images.append(c.data["path"])
+                                        logger.debug(f"[附件提取] 提取图片路径: {c.data['path']}")
+                                    elif "file_path" in c.data:
+                                        images.append(c.data["file_path"])
+                                        logger.debug(f"[附件提取] 提取图片路径（file_path）: {c.data['file_path']}")
+                                    else:
+                                        logger.warning(f"[附件提取] 图片 data 是 dict 但无 path/file_path 字段: keys={list(c.data.keys())}")
+                                elif isinstance(c.data, str):
+                                    # 如果 data 直接是字符串路径
+                                    if c.data.startswith('/') or c.data.startswith('.') or '\\' in c.data:
+                                        images.append(c.data)
+                                        logger.debug(f"[附件提取] 提取图片路径（字符串）: {c.data}")
+                                else:
+                                    logger.warning(f"[附件提取] 图片 data 类型未知: {type(c.data)}, value={c.data if len(str(c.data)) < 100 else str(c.data)[:100]}")
+
                             elif c.type == "log_file":
                                 # 日志文件数据包含路径
                                 if isinstance(c.data, dict) and "path" in c.data:
                                     log_files.append(c.data["path"])
+                                    logger.debug(f"[附件提取] 提取日志文件路径: {c.data['path']}")
+                                elif isinstance(c.data, str):
+                                    log_files.append(c.data)
+                                    logger.debug(f"[附件提取] 提取日志文件路径（字符串）: {c.data}")
                         break
 
                 if query:
@@ -1085,7 +1117,9 @@ class AIProvider(ABC):
                             metadata = {}
                         metadata["images"] = images
                         metadata["log_files"] = log_files
-                        logger.debug(f"保存对话历史附件信息: images={len(images)}, log_files={len(log_files)}")
+                        logger.info(f"[附件保存] 附件信息已添加到 metadata: images={len(images)}, log_files={len(log_files)}")
+                    else:
+                        logger.debug(f"[附件保存] 未提取到附件信息")
 
                     record_id = self._chat_history.save(
                         session_id=session_id or "unknown",
