@@ -41,6 +41,7 @@ class TicketPluginBase(ABC):
         user_question: str,
         chat_name: Optional[str],
         user_name: str,
+        user_id: str,
         images: Optional[List[str]] = None,
         log_files: Optional[List[str]] = None,
         ai_provider=None,
@@ -52,6 +53,7 @@ class TicketPluginBase(ABC):
             user_question: 用户问题
             chat_name: 群名（可选，私聊时为 None）
             user_name: 用户名
+            user_id: 用户 ID（飞书为 open_id，用于人员字段）
             images: 图片文件路径列表
             log_files: 日志文件路径列表
             ai_provider: AI Provider 实例（用于字段提取）

@@ -1656,6 +1656,7 @@ class FeishuBotAdapter(IMAdapter):
                     user_question=user_question,
                     chat_name=chat_name,
                     user_name=user_name,
+                    user_id=user_id,
                     images=images,
                     log_files=log_files,
                     ai_provider=self.assistant.ai_provider if hasattr(self.assistant, 'ai_provider') else None,

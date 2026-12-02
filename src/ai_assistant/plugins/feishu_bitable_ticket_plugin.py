@@ -108,6 +108,11 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             提取的字段字典，失败返回 None
         """
         try:
+            # 检查是否有 _call_subcall 方法（Anthropic Provider）
+            if not hasattr(ai_provider, '_call_subcall'):
+                logger.info("AI Provider 不支持子调用，跳过字段提取")
+                return None
+
             system_prompt = """你是飞书工单字段提取专家。请从用户问题中提取以下字段：
 
 1. 所在区域：用户所在的法院、地区或组织名称
@@ -125,34 +130,29 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
   "version": "系统版本或null"
 }"""
 
-            user_prompt = f"""群名: {chat_name or "无（私聊）"}
+            user_content = f"""群名: {chat_name or "无（私聊）"}
 用户名: {user_name}
 用户问题: {user_question}
 
 请提取工单字段（JSON 格式）："""
 
-            # 调用 AI Provider
-            response = ai_provider.call(
+            # 构建消息（参考 anthropic_provider 的 build_*_messages 模式）
+            messages = [
+                {"role": "user", "content": user_content},
+                {"role": "assistant", "content": "{"}  # prefill 强制 JSON 格式
+            ]
+
+            # 调用 AI Provider 的子调用方法
+            text = ai_provider._call_subcall(
                 system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                temperature=0.0,
+                messages=messages,
                 max_tokens=500,
+                prefill="{",
+                subcall="ticket_field_extraction",
             )
 
-            if not response or not response.get("content"):
-                logger.warning("AI 提取工单字段返回空响应")
-                return None
-
-            # 解析 JSON
-            content = response["content"].strip()
-            # 去掉可能的 markdown 代码块标记
-            if content.startswith("```"):
-                content = content.split("\n", 1)[1] if "\n" in content else content
-            if content.endswith("```"):
-                content = content.rsplit("\n", 1)[0] if "\n" in content else content
-            content = content.strip()
-
-            fields = json.loads(content)
+            # 解析 JSON（text 已包含 prefill）
+            fields = json.loads(text)
             logger.info(f"AI 提取工单字段成功: {fields}")
             return fields
 
@@ -165,6 +165,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
         user_question: str,
         chat_name: Optional[str],
         user_name: str,
+        user_id: str,
         ai_fields: Optional[Dict[str, Any]],
     ) -> Dict[str, Any]:
         """
@@ -174,6 +175,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             user_question: 用户问题
             chat_name: 群名（可选）
             user_name: 用户名
+            user_id: 用户 open_id（用于人员字段）
             ai_fields: AI 提取的字段（可能为 None）
 
         Returns:
@@ -184,7 +186,6 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
         case_or_keyword = user_question
         description = user_question
         version = "无"
-        contact_person = user_name
 
         # AI 提取成功时覆盖（只覆盖非 null 的字段）
         if ai_fields:
@@ -197,14 +198,21 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             if ai_fields.get("version"):
                 version = ai_fields["version"]
 
-        # 使用字段映射
-        return {
+        # 构建字段字典
+        fields = {
             self.field_mapping.get("area", "所在区域"): area,
             self.field_mapping.get("case_or_keyword", "案号或时间段或关键词"): case_or_keyword,
             self.field_mapping.get("description", "问题详细描述"): description,
             self.field_mapping.get("version", "系统版本"): version,
-            self.field_mapping.get("contact_person", "现场连线人"): contact_person,
         }
+
+        # 人员字段使用飞书格式（对象数组）
+        contact_person_field = self.field_mapping.get("contact_person", "现场连线人")
+        fields[contact_person_field] = [
+            {"id": user_id, "type": "openId"}
+        ]
+
+        return fields
 
     def _upload_file(self, file_path: str) -> Optional[str]:
         """
@@ -326,6 +334,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
         user_question: str,
         chat_name: Optional[str],
         user_name: str,
+        user_id: str,
         images: Optional[List[str]] = None,
         log_files: Optional[List[str]] = None,
         ai_provider=None,
@@ -337,6 +346,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             user_question: 用户问题
             chat_name: 群名（可选）
             user_name: 用户名
+            user_id: 用户 open_id（用于人员字段）
             images: 图片文件路径列表
             log_files: 日志文件路径列表
             ai_provider: AI Provider 实例（用于字段提取）
@@ -357,7 +367,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
 
             # 2. 构建字段
             fields = self._build_ticket_fields(
-                user_question, chat_name, user_name, ai_fields
+                user_question, chat_name, user_name, user_id, ai_fields
             )
 
             # 3. 上传附件
