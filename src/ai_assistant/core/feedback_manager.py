@@ -30,7 +30,7 @@ class FeedbackManager:
         self.feedback_dir.mkdir(parents=True, exist_ok=True)
         self.db_manager = db_manager  # 数据库管理器
         self._lock = threading.Lock()
-        logger.info(f"反馈管理器初始化: {self.feedback_dir}, 数据库: {'启用' if db_manager else '未启用'}")
+        logger.debug(f"反馈管理器初始化: {self.feedback_dir}, 数据库: {'启用' if db_manager else '未启用'}")
 
     def save_feedback(
         self,

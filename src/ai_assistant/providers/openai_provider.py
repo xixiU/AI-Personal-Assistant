@@ -113,7 +113,7 @@ class OpenAIProvider(AIProvider):
         self.max_rounds = 6
         self.max_time = 300
 
-        logger.info(f"OpenAI Provider 初始化: {base_url}, 模型: {model}")
+        logger.debug(f"OpenAI Provider 初始化: {base_url}, 模型: {model}")
 
     def _send_with_context(
         self,

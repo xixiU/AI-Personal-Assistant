@@ -45,7 +45,7 @@ class UserManager:
         # 自动创建管理员账号（如果配置了且不存在）
         self._ensure_admin_exists()
 
-        logger.info("用户管理器初始化完成")
+        logger.debug("用户管理器初始化完成")
 
     def create_user(
         self,

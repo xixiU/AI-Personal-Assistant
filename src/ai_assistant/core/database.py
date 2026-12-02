@@ -76,7 +76,7 @@ class DatabaseManager:
             autocommit=False, autoflush=False, bind=self.engine
         )
 
-        logger.info(f"数据库管理器初始化完成: {self.db_type}")
+        logger.debug(f"数据库管理器初始化完成: {self.db_type}")
 
     def _build_connection_string(
         self,

@@ -747,7 +747,7 @@ class AnthropicProvider(AIProvider):
             logger.info(f"使用自定义 base_url: {base_url}")
 
         self.client = anthropic.Anthropic(**client_kwargs)
-        logger.info(f"Anthropic Provider 初始化: model={model}, base_url={base_url or '默认'}")
+        logger.debug(f"Anthropic Provider 初始化: model={model}, base_url={base_url or '默认'}")
 
         # Git 工具（由外部注入）
         self.git_tools = None

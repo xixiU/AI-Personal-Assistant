@@ -55,7 +55,7 @@ class TicketPluginLoader:
                     return None
 
                 plugin = FeishuBitableTicketPlugin(plugin_config)
-                logger.info(f"工单插件加载成功: {plugin.get_name()}")
+                logger.debug(f"工单插件加载成功: {plugin.get_name()}")
                 return plugin
 
             else:
