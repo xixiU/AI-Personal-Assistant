@@ -1097,6 +1097,7 @@ class AIProvider(ABC):
                                         logger.debug(f"[附件提取] 提取图片路径（file_path）: {c.data['file_path']}")
                                     elif "data" in c.data and "media_type" in c.data:
                                         # Base64 图片数据，需要保存到文件
+                                        logger.debug(f"[附件提取] 检测到 base64 图片: media_type={c.data.get('media_type')}, data_len={len(c.data.get('data', ''))}")
                                         try:
                                             import base64
                                             import os
@@ -1126,9 +1127,11 @@ class AIProvider(ABC):
                                             # 写入文件
                                             if isinstance(image_data, str):
                                                 # base64 字符串
+                                                logger.debug(f"[附件保存] 解码 base64 字符串: len={len(image_data)}")
                                                 image_bytes = base64.b64decode(image_data)
                                             else:
                                                 # 已经是 bytes
+                                                logger.debug(f"[附件保存] 图片数据已是 bytes: len={len(image_data)}")
                                                 image_bytes = image_data
 
                                             with open(file_path, 'wb') as f:
