@@ -420,8 +420,8 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             if not record_id:
                 return False, "创建工单失败，请稍后再试"
 
-            # 5. 返回工单记录行链接
-            ticket_url = f"{self.domain}/record/{record_id}?ccm_open_type=im_card_automation_button"
+            # 5. 返回工单记录链接（格式1：base + table + record）
+            ticket_url = f"{self.domain}/base/{self.base_id}?table={self.table_id}&record={record_id}"
             return True, ticket_url
 
         except Exception as e:
