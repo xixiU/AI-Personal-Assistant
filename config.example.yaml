@@ -326,6 +326,6 @@ ticket_plugin:
       case_or_keyword: "案号或时间段或关键词"  # 案件标识（AI 提取或用户问题）
       description: "问题详细描述"          # 问题描述（AI 提取或用户问题）
       version: "系统版本"                  # 系统版本号（AI 提取或"无"）
-      contact_person: "现场连线人"         # 联系人（用户名）
+      contact_person: "现场联系人"         # 联系人（用户名）
       attachment: "附件"                   # 附件字段（图片、日志文件）
 
