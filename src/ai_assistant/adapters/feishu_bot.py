@@ -1904,7 +1904,7 @@ class FeishuBotAdapter(IMAdapter):
                     # 使用已有实例，避免重复初始化
                     if not self.chat_history_manager:
                         logger.error("对话历史管理器未初始化")
-                        continue
+                        return None  # 返回 None 而不是 continue
 
                     # 优先通过 message_id 精确查找
                     record_id = self.chat_history_manager.find_record_by_message_id(message_id, source="feishu")
