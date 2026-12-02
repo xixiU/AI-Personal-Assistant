@@ -1919,7 +1919,7 @@ class FeishuBotAdapter(IMAdapter):
                             # 从消息数据提取 query
                             query = self._extract_query_from_message(message_data)
                             if query:
-                                record_id = history_mgr.find_record_by_query(chat_id, query, source="feishu")
+                                record_id = self.chat_history_manager.find_record_by_query(chat_id, query, source="feishu")
                                 if record_id:
                                     logger.info(f"✅ Found record_id={record_id} via query fallback")
                                 else:
