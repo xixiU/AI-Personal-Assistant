@@ -22,7 +22,7 @@ class ChatHistoryManager:
         self.history_dir.mkdir(parents=True, exist_ok=True)
         self.db_manager = db_manager  # 数据库管理器（可选）
         self._lock = threading.Lock()
-        logger.debug(f"对话历史管理器初始化: {self.history_dir}, 数据库: {'启用' if db_manager else '未启用'}")
+        logger.info(f"对话历史管理器初始化: {self.history_dir}, 数据库: {'启用' if db_manager else '未启用'}")
 
     def save(
         self,

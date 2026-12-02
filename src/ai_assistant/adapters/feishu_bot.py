@@ -121,7 +121,7 @@ class FeishuBotAdapter(IMAdapter):
 
             self._ticket_plugin = TicketPluginLoader.load_plugin(ticket_config)
             if self._ticket_plugin:
-                logger.debug(f"工单插件加载成功: {self._ticket_plugin.get_name()}")
+                logger.info(f"工单插件加载成功: {self._ticket_plugin.get_name()}")
             else:
                 logger.warning("工单插件加载失败：TicketPluginLoader.load_plugin() 返回 None")
             return self._ticket_plugin
