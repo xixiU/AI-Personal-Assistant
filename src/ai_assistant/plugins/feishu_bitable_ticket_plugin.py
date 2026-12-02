@@ -207,7 +207,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
         }
 
         # 人员字段使用飞书格式（对象数组）
-        contact_person_field = self.field_mapping.get("contact_person", "现场连线人")
+        contact_person_field = self.field_mapping.get("contact_person", "联系人")
         fields[contact_person_field] = [
             {"id": user_id, "type": "openId"}
         ]
