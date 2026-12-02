@@ -280,13 +280,36 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
         Returns:
             附件 token 列表，格式: [{"file_token": "xxx"}]
         """
+        logger.info(f"开始上传附件: images={len(images)}, log_files={len(log_files)}")
         attachment_tokens = []
 
-        for file_path in images + log_files:
-            file_token = self._upload_file(file_path)
-            if file_token:
-                attachment_tokens.append({"file_token": file_token})
+        # 上传图片
+        for file_path in images:
+            try:
+                logger.debug(f"上传图片: {file_path}")
+                file_token = self._upload_file(file_path)
+                if file_token:
+                    attachment_tokens.append({"file_token": file_token})
+                    logger.info(f"图片上传成功: {file_path} -> {file_token}")
+                else:
+                    logger.warning(f"图片上传失败: {file_path}")
+            except Exception as e:
+                logger.error(f"图片上传异常: {file_path}, error={e}", exc_info=True)
 
+        # 上传日志文件
+        for file_path in log_files:
+            try:
+                logger.debug(f"上传日志文件: {file_path}")
+                file_token = self._upload_file(file_path)
+                if file_token:
+                    attachment_tokens.append({"file_token": file_token})
+                    logger.info(f"日志文件上传成功: {file_path} -> {file_token}")
+                else:
+                    logger.warning(f"日志文件上传失败: {file_path}")
+            except Exception as e:
+                logger.error(f"日志文件上传异常: {file_path}, error={e}", exc_info=True)
+
+        logger.info(f"附件上传完成: 总数={len(attachment_tokens)}")
         return attachment_tokens
 
     def _create_record(self, fields: Dict[str, Any]) -> Optional[str]:
@@ -311,6 +334,12 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
                 "Content-Type": "application/json",
             }
 
+            # 增加调试日志
+            logger.debug(f"创建工单字段: {fields}")
+            attachment_field = self.field_mapping.get("attachment", "附件")
+            if attachment_field in fields:
+                logger.info(f"附件字段值: {fields[attachment_field]}")
+
             response = self.session.post(
                 url, headers=headers, json={"fields": fields}, timeout=10
             )
@@ -326,7 +355,7 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
                 return None
 
         except Exception as e:
-            logger.error(f"创建工单异常: {e}")
+            logger.error(f"创建工单异常: {e}", exc_info=True)
             return None
 
     def create_ticket(

@@ -130,6 +130,111 @@ class FeishuBotAdapter(IMAdapter):
             logger.error(f"加载工单插件失败: {e}", exc_info=True)
             return None
 
+    def _async_create_ticket(self, record_id: str, user_id: str, user_name: str, chat_id: str):
+        """
+        异步创建工单并私信通知结果
+
+        Args:
+            record_id: 对话历史记录 ID
+            user_id: 用户 open_id
+            user_name: 用户名
+            chat_id: 群聊 ID
+        """
+        try:
+            # 1. 加载工单插件
+            ticket_plugin = self._load_ticket_plugin()
+            if not ticket_plugin:
+                self._send_ticket_result_notification(user_id, False, "工单功能未启用")
+                return
+
+            # 2. 查询对话历史
+            from ai_assistant.core.chat_history import ChatHistoryManager
+            chat_history_mgr = ChatHistoryManager(
+                history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
+                db_manager=self.assistant.db_manager
+            )
+            history_record = chat_history_mgr.get_record_by_id(record_id)
+
+            if not history_record:
+                self._send_ticket_result_notification(user_id, False, "无法找到原始消息")
+                return
+
+            # 3. 获取用户问题和附件
+            user_question = history_record.get("query", "")
+            images = history_record.get("images", [])
+            log_files = history_record.get("log_files", [])
+
+            # 增加调试日志（排查附件问题）
+            logger.debug(f"工单附件信息: record_id={record_id}, images={images}, log_files={log_files}")
+            logger.info(f"准备创建工单: 图片数={len(images)}, 日志文件数={len(log_files)}")
+
+            # 4. 获取群名
+            chat_name = None
+            if chat_id:
+                chat_info = self.get_chat_info(chat_id)
+                if chat_info:
+                    chat_name = chat_info.get("name")
+
+            # 5. 创建工单
+            success, result = ticket_plugin.create_ticket(
+                user_question=user_question,
+                chat_name=chat_name,
+                user_name=user_name,
+                user_id=user_id,
+                images=images,
+                log_files=log_files,
+                ai_provider=self.assistant.ai_provider if hasattr(self.assistant, 'ai_provider') else None,
+            )
+
+            # 6. 发送私信通知
+            self._send_ticket_result_notification(user_id, success, result)
+
+        except Exception as e:
+            logger.error(f"异步创建工单失败: {e}", exc_info=True)
+            self._send_ticket_result_notification(user_id, False, f"创建失败：{str(e)}")
+
+    def _send_ticket_result_notification(self, user_id: str, success: bool, result: str):
+        """
+        发送工单创建结果私信通知
+
+        Args:
+            user_id: 用户 open_id
+            success: 是否成功
+            result: 工单链接或错误信息
+        """
+        try:
+            if success:
+                # 成功：发送工单链接
+                content = f"✅ 工单创建成功\n\n📋 工单详情：\n{result}\n\n请点击链接查看完整信息"
+            else:
+                # 失败：发送错误信息
+                content = f"❌ 工单创建失败\n\n错误信息：{result}\n\n请联系管理员或稍后重试"
+
+            # 构建私信消息
+            token = self.get_tenant_access_token()
+            url = f"{self.base_url}/open-apis/im/v1/messages"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            }
+            payload = {
+                "receive_id": user_id,
+                "msg_type": "text",
+                "content": json.dumps({"text": content}),
+            }
+
+            response = requests.post(url, headers=headers, json=payload, timeout=10)
+            response.raise_for_status()
+            result_data = response.json()
+
+            if result_data.get("code") == 0:
+                logger.info(f"工单创建结果已私信通知: user_id={user_id}, success={success}")
+            else:
+                logger.error(f"发送工单结果私信失败: {result_data}")
+
+        except Exception as e:
+            logger.error(f"发送工单结果私信异常: {e}", exc_info=True)
+
     def cache_message_record(self, message_id: str, record_id: str):
         """
         缓存飞书消息 ID 到 record_id 的映射
@@ -1622,63 +1727,23 @@ class FeishuBotAdapter(IMAdapter):
                     logger.warning("⚠️ create_ticket missing record_id")
                     return {"toast": {"type": "error", "content": "暂无法创建工单，请稍后再试"}}
 
-                # 加载工单插件
-                ticket_plugin = self._load_ticket_plugin()
-                if not ticket_plugin:
-                    return {"toast": {"type": "error", "content": "工单功能未启用"}}
-
-                # 查询对话历史
-                from ai_assistant.core.chat_history import ChatHistoryManager
-                chat_history_mgr = ChatHistoryManager(
-                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                    db_manager=self.assistant.db_manager  # 启用双写
+                # 异步创建工单
+                import threading
+                thread = threading.Thread(
+                    target=self._async_create_ticket,
+                    args=(record_id, user_id, user_name, chat_id)
                 )
-                history_record = chat_history_mgr.get_record_by_id(record_id)
+                thread.daemon = True
+                thread.start()
 
-                if not history_record:
-                    return {"toast": {"type": "error", "content": "无法找到原始消息"}}
-
-                # 获取用户问题和附件
-                user_question = history_record.get("query", "")
-                images = history_record.get("images", [])
-                log_files = history_record.get("log_files", [])
-
-                # 获取群名和用户名
-                chat_name = None
-                if chat_id:
-                    # 获取群信息
-                    chat_info = self.get_chat_info(chat_id)
-                    if chat_info:
-                        chat_name = chat_info.get("name")
-
-                # 创建工单
-                success, result = ticket_plugin.create_ticket(
-                    user_question=user_question,
-                    chat_name=chat_name,
-                    user_name=user_name,
-                    user_id=user_id,
-                    images=images,
-                    log_files=log_files,
-                    ai_provider=self.assistant.ai_provider if hasattr(self.assistant, 'ai_provider') else None,
-                )
-
-                # 返回结果
-                if success:
-                    logger.info(f"✅ Ticket created: {result}")
-                    return {
-                        "toast": {
-                            "type": "success",
-                            "content": f"工单创建成功，点击查看：{result}"
-                        }
+                # 立即返回"创建中"提示
+                logger.info(f"🎫 工单创建任务已启动（异步）: record_id={record_id}, user_id={user_id}")
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": "⏳ 工单创建中，稍后将私信通知您"
                     }
-                else:
-                    logger.error(f"❌ Ticket creation failed: {result}")
-                    return {
-                        "toast": {
-                            "type": "error",
-                            "content": f"工单创建失败：{result}"
-                        }
-                    }
+                }
 
             # ===== 分支 1: 确认点踩（降级方案，不填写文字） =====
             if action_value.get("action") == "confirm_dislike_feedback":
