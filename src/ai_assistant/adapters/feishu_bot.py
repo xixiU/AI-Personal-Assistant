@@ -147,13 +147,12 @@ class FeishuBotAdapter(IMAdapter):
                 self._send_ticket_result_notification(user_id, False, "工单功能未启用")
                 return
 
-            # 2. 查询对话历史
-            from ai_assistant.core.chat_history import ChatHistoryManager
-            chat_history_mgr = ChatHistoryManager(
-                history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                db_manager=self.assistant.db_manager
-            )
-            history_record = chat_history_mgr.get_record_by_id(record_id)
+            # 2. 查询对话历史（使用已有实例，避免重复初始化）
+            if not self.chat_history_manager:
+                self._send_ticket_result_notification(user_id, False, "对话历史管理器未初始化")
+                return
+
+            history_record = self.chat_history_manager.get_record_by_id(record_id)
 
             if not history_record:
                 self._send_ticket_result_notification(user_id, False, "无法找到原始消息")
@@ -1678,11 +1677,11 @@ class FeishuBotAdapter(IMAdapter):
                 from ai_assistant.core.chat_history import ChatHistoryManager
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                chat_history_mgr = ChatHistoryManager(
-                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                    db_manager=self.assistant.db_manager  # 启用双写
-                )
-                history_record = chat_history_mgr.get_record_by_id(record_id)
+                # 使用已有实例，避免重复初始化
+                if not self.chat_history_manager:
+                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+
+                history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
                     return {"toast": {"type": "error", "content": "无法找到原始消息"}}
@@ -1772,11 +1771,11 @@ class FeishuBotAdapter(IMAdapter):
                 from ai_assistant.core.chat_history import ChatHistoryManager
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                chat_history_mgr = ChatHistoryManager(
-                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                    db_manager=self.assistant.db_manager  # 启用双写
-                )
-                history_record = chat_history_mgr.get_record_by_id(record_id)
+                # 使用已有实例，避免重复初始化
+                if not self.chat_history_manager:
+                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+
+                history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
                     return {"toast": {"type": "error", "content": "无法找到原始消息"}}
@@ -1845,11 +1844,11 @@ class FeishuBotAdapter(IMAdapter):
                 from ai_assistant.core.chat_history import ChatHistoryManager
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                chat_history_mgr = ChatHistoryManager(
-                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                    db_manager=self.assistant.db_manager  # 启用双写
-                )
-                history_record = chat_history_mgr.get_record_by_id(record_id)
+                # 使用已有实例，避免重复初始化
+                if not self.chat_history_manager:
+                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+
+                history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
                     return {"toast": {"type": "error", "content": "无法找到原始消息"}}
@@ -1955,11 +1954,11 @@ class FeishuBotAdapter(IMAdapter):
                 from ai_assistant.core.chat_history import ChatHistoryManager
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                chat_history_mgr = ChatHistoryManager(
-                    history_dir=getattr(self.assistant.config, 'chat_history_dir', './data/chat_history'),
-                    db_manager=self.assistant.db_manager  # 启用双写
-                )
-                history_record = chat_history_mgr.get_record_by_id(record_id)
+                # 使用已有实例，避免重复初始化
+                if not self.chat_history_manager:
+                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+
+                history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
                     return {"toast": {"type": "error", "content": "无法找到原始消息"}}
