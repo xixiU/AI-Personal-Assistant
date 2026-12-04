@@ -903,6 +903,36 @@ class AIAssistant:
 
         except Exception as e:
             logger.error(f"Failed to process event: {e}", exc_info=True)
+            # 对 im.message 事件发送友好错误提示（不泄露异常细节）
+            try:
+                # 检查是否是消息事件（需要给用户回复）
+                event_type = raw_data.get("header", {}).get("event_type", "")
+                if event_type in ["im.message.receive_v1", "im.message.message_read_v1"]:
+                    # 只对 receive_v1 回复错误提示，message_read_v1 等非消息事件不处理
+                    if event_type == "im.message.receive_v1":
+                        message_id = (raw_data.get("event", {})
+                                      .get("message", {})
+                                      .get("message_id"))
+                        chat_id = (raw_data.get("event", {})
+                                   .get("message", {})
+                                   .get("chat_id"))
+                        if message_id and chat_id and hasattr(adapter, '_send_text_reply'):
+                            adapter._send_text_reply(
+                                chat_id,
+                                message_id,
+                                "抱歉，处理您的消息时遇到错误，请稍后重试。"
+                            )
+                            # 清除"思考中"表情
+                            if hasattr(adapter, 'delete_reaction'):
+                                try:
+                                    thinking_emoji = "THINKING"
+                                    if hasattr(adapter, 'bot_config'):
+                                        thinking_emoji = adapter.bot_config.get('thinking_emoji', 'THINKING')
+                                    adapter.delete_reaction(message_id, emoji_type=thinking_emoji)
+                                except Exception:
+                                    pass  # 删除表情失败不影响主流程
+            except Exception as err:
+                logger.error(f"发送错误提示失败: {err}")
         finally:
             # 释放 session 处理锁
             deferred_event = None

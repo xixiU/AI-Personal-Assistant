@@ -1883,17 +1883,20 @@ class AnthropicProvider(AIProvider):
                     import concurrent.futures
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tool_uses), 5)) as executor:
                         futures = {}
+                        start_times = {}
                         for tool_use in tool_uses:
+                            tool_start = time.time()
                             future = executor.submit(
                                 self._execute_tool, tool_use.name, tool_use.input, log_tools=log_tools
                             )
                             futures[future] = tool_use
+                            start_times[future] = tool_start
 
                         for future in concurrent.futures.as_completed(futures):
                             tool_use = futures[future]
                             tool_name = tool_use.name
                             tool_input = tool_use.input
-                            tool_start = time.time()
+                            tool_start = start_times[future]
                             try:
                                 result = future.result(timeout=30)
                                 tool_elapsed = int((time.time() - tool_start) * 1000)
@@ -2947,7 +2950,8 @@ AI 回答：
         self,
         messages: List[Message],
         user_message: str,
-        reason: str = "no_relevant_docs"
+        reason: str = "no_relevant_docs",
+        original_rag_answer: str = ""
     ) -> tuple[str, Dict[str, Any]]:
         """
         RAG 模式降级到代码排查模式
@@ -2956,58 +2960,63 @@ AI 回答：
             messages: 消息列表
             user_message: 用户消息
             reason: 降级原因
+            original_rag_answer: 原始 RAG 回答（降级失败时返回）
 
         Returns:
             (回复文本, metadata)
         """
         logger.info(f"RAG 模式降级到 Operations 模式，原因: {reason}")
 
-        # 从 messages 的 metadata 中提取平台和用户信息
-        platform = "feishu"
-        user_id = None
-        chat_id = None
-
-        # 从最后一条 user 消息中提取 metadata
-        last_user_msg = next(
-            (msg for msg in reversed(messages) if msg.role == "user"), None
-        )
-        if last_user_msg and last_user_msg.metadata:
-            meta = last_user_msg.metadata
-            platform = meta.get("source", "feishu")
-            user_id = meta.get("operator_id") or meta.get("user_id")
-            chat_id = meta.get("chat_id")
-
-        # 检查是否有 Operations 权限
-        from ai_assistant.core.config import config
-        has_permission = False
-
-        if platform == "feishu" and user_id:
-            # 检查个人权限
-            operators = config.get("operations", {}).get("authorization", {}).get("operators", {}).get("feishu", [])
-            for op in operators:
-                if op.get("open_id") == user_id:
-                    has_permission = True
-                    break
-
-            # 检查群组权限
-            if not has_permission and chat_id:
-                groups = config.get("operations", {}).get("authorization", {}).get("groups", {}).get("feishu", [])
-                for group in groups:
-                    if group.get("chat_id") == chat_id:
-                        has_permission = True
-                        break
-
-        if not has_permission:
-            logger.warning(f"用户 {user_id} 无 Operations 权限，无法自动切换")
-            return (
-                "抱歉，在知识库中未找到相关信息。如需代码排查，请联系管理员开通权限。",
-                {"mode": "rag", "fallback": "denied", "reason": reason}
-            )
-
-        # 切换到 Operations 模式
-        logger.info(f"用户 {user_id} 有权限，切换到 Operations 模式")
-
         try:
+            # 从 messages 的 metadata 中提取平台和用户信息
+            operator_id = None
+            operator_name = None
+            source = "feishu"
+            chat_id = None
+
+            # 从最后一条 user 消息中提取 metadata
+            last_user_msg = next(
+                (msg for msg in reversed(messages) if msg.role == "user"), None
+            )
+            if last_user_msg and last_user_msg.metadata:
+                meta = last_user_msg.metadata
+                source = meta.get("source", "feishu")
+                operator_id = meta.get("operator_id") or meta.get("user_id")
+                operator_name = meta.get("operator_name") or meta.get("username")
+                chat_id = meta.get("chat_id")
+
+            # 检查是否有 Operations 权限（使用与 Agentic 模式一致的鉴权）
+            has_permission = False
+            if self.operations_tools and self.operations_tools.operations_manager:
+                from ai_assistant.core.operations_models import OperatorIdentity
+                ops_manager = self.operations_tools.operations_manager
+                operator = OperatorIdentity(
+                    user_id=operator_id or "unknown",
+                    username=operator_name or operator_id or "unknown",
+                    metadata={"channel": source},
+                )
+                # 任取一台机器做白名单/群组校验（授权是渠道级别，与具体机器无关）
+                any_machine = next(iter(ops_manager.machines.values()), None)
+                has_permission = ops_manager.is_authorized(
+                    operator, any_machine, chat_id=chat_id
+                )
+
+            if not has_permission:
+                logger.warning(
+                    f"用户 {operator_name or operator_id} 无 Operations 权限，无法自动切换 "
+                    f"(operator_id={operator_id}, chat_id={chat_id})"
+                )
+                # 降级失败，返回原始 RAG 回答（如果有）
+                if original_rag_answer:
+                    return (original_rag_answer, {"mode": "rag", "fallback": "denied", "reason": reason})
+                return (
+                    "抱歉，在知识库中未找到相关信息。如需代码排查，请联系管理员开通权限。",
+                    {"mode": "rag", "fallback": "denied", "reason": reason}
+                )
+
+            # 切换到 Operations 模式
+            logger.info(f"用户 {operator_name or operator_id} 有权限，切换到 Operations 模式")
+
             # 注入空文档上下文（代码排查模式不需要文档）
             response_text, metadata = self._send_with_context_agentic(
                 messages=messages,
@@ -3024,7 +3033,10 @@ AI 回答：
             return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
 
         except Exception as e:
-            logger.error(f"切换到 Operations 模式失败: {e}", exc_info=True)
+            logger.error(f"降级到 Operations 模式失败: {e}", exc_info=True)
+            # 降级失败，返回原始 RAG 回答（如果有）
+            if original_rag_answer:
+                return (original_rag_answer, {"mode": "rag", "fallback": "failed", "error": str(e)})
             return (
                 "抱歉，在知识库中未找到相关信息，且代码排查模式启动失败。",
                 {"mode": "rag", "fallback": "failed", "error": str(e)}
@@ -3060,7 +3072,8 @@ AI 回答：
                 return self._fallback_to_operations(
                     messages=messages,
                     user_message=user_message,
-                    reason="no_docs_retrieved"
+                    reason="no_docs_retrieved",
+                    original_rag_answer=""
                 )
 
         # 在 try 之外初始化：except 分支要拿它打请求体骨架，
@@ -3132,7 +3145,8 @@ AI 回答：
                 fallback_result = self._fallback_to_operations(
                     messages=messages,
                     user_message=user_message[:200],
-                    reason="refusal_after_retry"
+                    reason="refusal_after_retry",
+                    original_rag_answer=""
                 )
 
                 # 如果降级成功（metadata 中没有 error），直接返回
@@ -3192,7 +3206,8 @@ AI 回答：
                 return self._fallback_to_operations(
                     messages=messages,
                     user_message=user_message,
-                    reason="answer_quality_insufficient"
+                    reason="answer_quality_insufficient",
+                    original_rag_answer=reply
                 )
 
             metadata = {
