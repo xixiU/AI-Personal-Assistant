@@ -28,6 +28,7 @@ from ai_assistant.core.ai_provider import (
     _parse_prompt_safety_response,
     _DOC_FILTER_SYSTEM_PROMPT,
     wrap_user_data,
+    _join_prefill,
     parse_doc_index_list,
     log_subcall_degraded,
     flatten_message_text,
@@ -557,6 +558,56 @@ class OpenAIProvider(AIProvider):
         except Exception as e:
             logger.warning(f"OpenAI 关键词提取失败，返回降级值: {e}")
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
+
+    def _call_relevance_subcall(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        prefill: str,
+    ) -> str:
+        """
+        执行近期历史关联判定子调用（OpenAI 兼容接口）。
+
+        Args:
+            system_prompt: system prompt
+            messages: 消息列表（末项为 assistant prefill）
+            prefill: assistant 预填文本
+
+        Returns:
+            完整输出文本（含 prefill 前缀）
+
+        Raises:
+            Exception: 调用失败时向上抛出
+        """
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        # OpenAI 兼容接口：system prompt 作为第一条 system 消息
+        api_messages = [{"role": "system", "content": system_prompt}]
+
+        # 添加 user/assistant 消息（去掉末尾的 prefill，OpenAI 不支持）
+        for msg in messages[:-1]:  # 跳过末尾 prefill
+            api_messages.append(msg)
+
+        payload = {
+            "model": self.model,
+            "messages": api_messages,
+            "max_tokens": 100,
+            "temperature": 0,
+        }
+
+        response = requests.post(
+            f"{self.base_url}/v1/chat/completions",
+            json=payload,
+            headers=headers,
+            timeout=30,
+        )
+        response.raise_for_status()
+        text = response.json()["choices"][0]["message"]["content"]
+
+        # OpenAI 不支持 prefill，返回的是完整 JSON，用 _join_prefill 处理可能的双前缀
+        return _join_prefill(prefill, text)
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
         """

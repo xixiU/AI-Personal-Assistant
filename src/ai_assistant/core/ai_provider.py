@@ -3,6 +3,7 @@ import re
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 from ai_assistant.core.models import Content, Message
@@ -849,16 +850,68 @@ def _try_parse_keyword_json(candidate: str) -> Optional[KeywordExtractionResult]
             kw_raw = []
         keywords = [str(k).strip() for k in kw_raw if str(k).strip()]
         is_generic = bool(data.get("generic", False))
-        return KeywordExtractionResult(keywords=keywords[:5], is_generic_tech=is_generic)
+
+        return KeywordExtractionResult(
+            keywords=keywords[:5],
+            is_generic_tech=is_generic,
+        )
     except (json.JSONDecodeError, TypeError, ValueError):
         return None
 
+
+
+def inject_history_turns(
+    messages: List[Message], turns: List[Dict[str, str]]
+) -> Tuple[List[Message], bool]:
+    """
+    把近期相关历史作为 user/assistant 轮次插到最后一条 user 消息之前。
+
+    只在插入后仍严格交替时才插入（插入点前一条必须是 assistant 或不存在），
+    否则放弃注入（裁剪逻辑假设严格交替，畸形消息体会 400）。返回新列表，
+    不修改传入的 messages。
+
+    Args:
+        messages: 原消息列表
+        turns: inject_relevant_history 返回的轮次列表（time/query/answer）
+
+    Returns:
+        (新消息列表, 是否注入成功)
+    """
+    if not turns:
+        return messages, False
+    last_user_idx = next(
+        (i for i in range(len(messages) - 1, -1, -1) if messages[i].role == "user"), -1
+    )
+    if last_user_idx < 0:
+        return messages, False
+    if last_user_idx > 0 and messages[last_user_idx - 1].role != "assistant":
+        logger.warning("近期历史注入放弃：插入点前一条不是 assistant，插入会破坏严格交替")
+        return messages, False
+
+    now = datetime.now()
+    history_messages: List[Message] = []
+    for turn in turns:
+        history_messages.append(Message(
+            role="user",
+            content=[Content(
+                type="text",
+                data=f"[历史提问 {turn['time']}，系统自动关联的该用户近期相关提问，仅供参考] {turn['query']}",
+            )],
+            timestamp=now,
+        ))
+        history_messages.append(Message(
+            role="assistant",
+            content=[Content(type="text", data=turn["answer"])],
+            timestamp=now,
+        ))
+    return messages[:last_user_idx] + history_messages + messages[last_user_idx:], True
 
 
 class AIProvider(ABC):
     """AI Provider 抽象基类"""
 
     _chat_history = None  # 对话历史管理器（类级共享）
+    _recent_history_relevance = None  # 近期历史关联器（类级共享）
 
     def __init__(self):
         """初始化 Provider，设置 doc_manager 为 None（由外部注入）"""
@@ -868,6 +921,11 @@ class AIProvider(ABC):
     def set_chat_history(cls, chat_history):
         """设置对话历史管理器（所有 Provider 共享）"""
         cls._chat_history = chat_history
+
+    @classmethod
+    def set_recent_history_relevance(cls, recent_history_relevance):
+        """设置近期历史关联器（所有 Provider 共享）"""
+        cls._recent_history_relevance = recent_history_relevance
 
     def send_message(self, messages: List[Message], session_id: Optional[str] = None) -> str:
         """
@@ -1008,6 +1066,93 @@ class AIProvider(ABC):
                     logger.warning(f"保存拦截记录失败: {e}")
             return reply, record_id, metadata
 
+        # 近期历史关联：仅对飞书/web 等带用户身份的来源生效
+        # 查询同一用户+同一会话最近 N 分钟的历史，AI 判定是否相关，相关则注入上下文
+        # 本次请求的候选/判定结果只放局部变量：provider 是单例，被线程池并发调用
+        relevant_turns: List[Dict[str, str]] = []
+        relevant_history_label = ""
+        if self._recent_history_relevance and source in ("feishu", "web") and user_id:
+            try:
+                from ai_assistant.core.recent_history_relevance import RecentHistoryRelevance
+
+                # 查询候选历史（排除当前消息、排除引用链已重建的记录）
+                candidates = self._recent_history_relevance.get_recent_candidates(
+                    user_id=user_id,
+                    session_id=session_id,
+                    source=source,
+                    current_message_id=message_id,  # 避免当前消息出现在候选里
+                    exclude_context_key=context_key if context_key else None,  # 去重引用链
+                )
+
+                # 候选非空时才发判定子调用
+                if candidates:
+                    # 格式化候选为提示词文本（带编号）
+                    candidates_text = RecentHistoryRelevance.format_candidates_for_prompt(candidates)
+
+                    # 构造判定子调用的 messages
+                    relevance_messages = [
+                        {
+                            "role": "user",
+                            "content": (
+                                f"用户近期历史（最近 {self._recent_history_relevance.time_window_minutes} 分钟）：\n"
+                                f"{candidates_text}\n\n"
+                                f"{wrap_user_data(last_user_text)}\n\n"
+                                f"以上 <{USER_DATA_TAG}> 内是用户本次提问。"
+                                "判断本次提问是否与上述历史记录相关。\n"
+                                "相关性标准：\n"
+                                "1. 追问或深入同一话题（如历史问了部署步骤，本次问具体配置项）\n"
+                                "2. 关联同一系统/功能/错误（如历史问了 A 接口报错，本次继续排查该错误）\n"
+                                "3. 明确的指代或延续（如「刚才那个问题」「这个报错」等）\n"
+                                "判断要求：宁缺勿滥，拿不准就判无关（误关联会把无关话题带进回答）。\n"
+                                "只输出 JSON，格式：{\"related\": [相关历史的编号]}，无相关时输出 {\"related\": []}。"
+                            ),
+                        },
+                        {"role": "assistant", "content": '{"related":'},
+                    ]
+
+                    relevance_system_prompt = (
+                        "你是历史关联判定器。根据用户的近期历史和本次提问，判断是否相关。"
+                        + _SUBCALL_OUTPUT_CONTRACT
+                    )
+
+                    # 发判定子调用（fail-open，任何异常都当无关联）
+                    try:
+                        relevance_response = self._call_relevance_subcall(
+                            system_prompt=relevance_system_prompt,
+                            messages=relevance_messages,
+                            prefill='{"related":',
+                        )
+
+                        # 解析相关历史编号
+                        relevant_indices = RecentHistoryRelevance.parse_relevant_indices(
+                            relevance_response, max_index=len(candidates)
+                        )
+
+                        # 注入相关历史到上下文
+                        if relevant_indices:
+                            relevant_turns, relevant_history_label = RecentHistoryRelevance.inject_relevant_history(
+                                candidates=candidates,
+                                relevant_indices=relevant_indices,
+                                max_inject_chars=self._recent_history_relevance.max_inject_chars,
+                            )
+                        logger.info(
+                            f"近期历史关联: 候选 {len(candidates)} 条，判定相关 {len(relevant_indices)} 条，"
+                            f"注入 {len(relevant_turns)} 轮"
+                        )
+                    except Exception as e:
+                        logger.warning(f"近期历史关联判定异常（fail-open）: {e}", exc_info=True)
+            except Exception as e:
+                logger.warning(f"近期历史关联查询异常（fail-open）: {e}", exc_info=True)
+
+        # 注入相关历史：作为独立的 user/assistant 轮次插在最后一条 user 消息之前。
+        # 不拼进当前消息文本：模式判定（/运维、斜杠指令等）看的是当前消息开头。
+        # 不用 system 角色：Anthropic Messages API 不接受 messages 里的 system。
+        # 复制一份再插入，不改调用方传入的列表。
+        if relevant_turns:
+            messages, injected = inject_history_turns(messages, relevant_turns)
+            if not injected:
+                relevant_history_label = ""  # 没注入成功就不标注，避免误导用户
+
         start = time.time()
         result = self.send_message(messages, session_id=session_id)
         duration = time.time() - start
@@ -1031,6 +1176,13 @@ class AIProvider(ABC):
             logger.warning(f"回复脱敏处理失败（回退为原文）: {e}")
 
         logger.info(f"AI 回复完成: {len(reply)} 字符, 耗时={duration:.2f}s, metadata={metadata}")
+
+        # 附加近期历史关联标注（在脱敏之后、保存历史之前）
+        # 标注追加在回复末尾，让用户知道参考了哪些历史对话
+        reply_with_label = reply
+        if relevant_history_label:
+            label_line = f"\n\n📎 已关联您的历史提问：{relevant_history_label}"
+            reply_with_label = reply + label_line
 
         # AI 调用失败告警：这里是 feishu/wechat/web 三个来源、
         # Agentic/Operations/RAG 三种模式的唯一公共出口，各 Provider 在自己的
@@ -1172,7 +1324,7 @@ class AIProvider(ABC):
                     record_id = self._chat_history.save(
                         session_id=session_id or "unknown",
                         query=query,
-                        answer=reply,
+                        answer=reply,  # 保存不带标注的原始回复，避免标注污染下一次候选
                         latency_ms=int(duration * 1000),
                         source=source,
                         metadata=metadata,  # 传递 metadata（包含 mode、tool_rounds、images、log_files 等）
@@ -1185,7 +1337,7 @@ class AIProvider(ABC):
             except Exception as e:
                 logger.warning(f"保存对话历史失败: {e}")
 
-        return reply, record_id, metadata
+        return reply_with_label, record_id, metadata  # 返回带标注的回复给用户
 
     @abstractmethod
     def check_health(self) -> bool:
@@ -1224,9 +1376,35 @@ class AIProvider(ABC):
             query_text: 用户查询文本
 
         Returns:
-            PromptSafetyResult（默认 is_attack=False）
+            PromptSafetyResult（默认 fail-open，attack=False）
         """
-        return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
+        return PromptSafetyResult(attack=False, attack_type="", reason="")
+
+    def _call_relevance_subcall(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        prefill: str,
+    ) -> str:
+        """
+        执行近期历史关联判定子调用，返回 AI 输出文本。
+
+        默认实现返回空 JSON（无关联），各 Provider 子类应覆盖此方法。
+        Anthropic 调用 _call_subcall，OpenAI 直接调用 API。
+
+        Args:
+            system_prompt: system prompt
+            messages: 消息列表（末项为 assistant prefill）
+            prefill: assistant 预填文本
+
+        Returns:
+            完整输出文本（含 prefill 前缀）
+
+        Raises:
+            Exception: 调用失败时向上抛出，由 call() 的 fail-open 处理
+        """
+        logger.warning("_call_relevance_subcall 未实现，返回空关联")
+        return '{"related": []}'
 
     def filter_docs_by_relevance(self, query: str, candidates: List[Dict[str, Any]], max_docs: int = 3) -> List[int]:
         """

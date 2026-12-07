@@ -291,6 +291,22 @@ class AIAssistant:
             # 设置到 AIProvider 基类（所有渠道共享）
             from ai_assistant.core.ai_provider import AIProvider
             AIProvider.set_chat_history(self.chat_history)
+
+            # 初始化并注入近期历史关联器
+            from ai_assistant.core.chat_history_db import ChatHistoryDBQuery
+            from ai_assistant.core.recent_history_relevance import RecentHistoryRelevance
+
+            recent_history_config = getattr(self.config, 'context_recent_history', None) or {}
+            chat_history_db_query = ChatHistoryDBQuery(self.db_manager)
+            recent_history_relevance = RecentHistoryRelevance(
+                db_query=chat_history_db_query,
+                enabled=recent_history_config.get('enabled', True),
+                time_window_minutes=recent_history_config.get('time_window_minutes', 30),
+                max_candidates=recent_history_config.get('max_candidates', 10),
+                max_inject_chars=recent_history_config.get('max_inject_chars', 2000),
+            )
+            AIProvider.set_recent_history_relevance(recent_history_relevance)
+            logger.info("近期历史关联器已注入到 AIProvider")
         else:
             self.chat_history = None
 
@@ -859,6 +875,7 @@ class AIAssistant:
                     chain_info=chain_info,
                     user_id=feishu_user_id,
                     user_name=feishu_user_name,
+                    message_id=message_id,
                 )
                 # 附件超限时由程序在回复末尾追加提示，不依赖 AI 自己决定要不要说。
                 # content_parts 已并入 pending/own/quoted 三路附件（含引用缓存命中的块）。

@@ -21,6 +21,12 @@ context:
   # 注：回溯到的历史图片只作为上下文参考，不会触发代码排查模式
   #（否则群里别人早前发的无关截图会把普通提问拖进排查模式）
   feishu_lookback_count: 5
+  # 近期历史关联：自动查该用户最近 N 分钟的问答，大模型判定相关后注入并标注
+  recent_history:
+    enabled: true
+    time_window_minutes: 30
+    max_candidates: 10
+    max_inject_chars: 2000
 
 # 日志文件附件（用户上传 .log/.txt 或 zip 日志包，自动进入代码排查模式）
 log_files:

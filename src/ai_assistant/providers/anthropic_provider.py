@@ -981,6 +981,34 @@ class AnthropicProvider(AIProvider):
 
             return text_blocks[0].text
 
+    def _call_relevance_subcall(
+        self,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        prefill: str,
+    ) -> str:
+        """
+        执行近期历史关联判定子调用（复用 _call_subcall 逻辑）。
+
+        Args:
+            system_prompt: system prompt
+            messages: 消息列表（末项为 assistant prefill）
+            prefill: assistant 预填文本
+
+        Returns:
+            完整输出文本（含 prefill 前缀）
+
+        Raises:
+            Exception: 调用失败时向上抛出
+        """
+        return self._call_subcall(
+            system_prompt=system_prompt,
+            messages=messages,
+            max_tokens=100,  # 判定输出很短，只需要 {"related": [1, 3]}
+            prefill=prefill,
+            subcall="recent_history_relevance",
+        )
+
     def extract_keywords(self, query_text: str) -> KeywordExtractionResult:
         """
         使用 Claude 从用户查询中提取搜索关键词 + 判断是否通用技术问题

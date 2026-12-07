@@ -993,7 +993,16 @@ class WebhookServer:
             context_messages = self.context_manager.get_context(session_id)
 
             # 调用 AI 生成回复（返回回复文本 + chat_history 记录主键）
-            reply, record_id, metadata = self.ai_provider.call(context_messages, session_id=session_id, source="web")
+            # web 端：user 是登录用户的 dict，包含 user_id、username 等字段
+            user_id = user.get("user_id", "") if user else ""
+            user_name = user.get("username", "") if user else ""
+            reply, record_id, metadata = self.ai_provider.call(
+                context_messages,
+                session_id=session_id,
+                source="web",
+                user_id=user_id,
+                user_name=user_name,
+            )
 
             # 将 AI 回复添加到上下文
             # metadata 必须带上：_inherited_chain_mode() 靠 assistant 消息的

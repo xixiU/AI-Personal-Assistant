@@ -137,6 +137,9 @@ class Config:
     # 工单插件配置
     ticket_plugin: Optional[Dict[str, Any]] = None  # 工单插件配置（enabled, plugin_type, feishu_bitable 等）
 
+    # 近期历史关联配置（从 context 段读取）
+    context_recent_history: Optional[Dict[str, Any]] = None  # 近期历史关联配置（enabled, time_window_minutes, max_candidates, max_inject_chars 等）
+
     def __post_init__(self):
         """初始化后处理"""
         if self.adapters is None:
@@ -198,6 +201,9 @@ class Config:
             config.context_feishu_lookback_count = data["context"].get(
                 "feishu_lookback_count", config.context_feishu_lookback_count
             )
+            # 解析近期历史关联配置
+            if "recent_history" in data["context"]:
+                config.context_recent_history = data["context"]["recent_history"]
 
         # 解析日志文件附件配置
         if "log_files" in data:
