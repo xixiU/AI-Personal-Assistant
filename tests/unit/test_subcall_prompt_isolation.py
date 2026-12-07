@@ -437,9 +437,8 @@ def test_provider_filter_docs_parses_index_from_explained_output():
     """证据 1-A 走完整链路：prefill 拼回 + 分层解析，必须拿到 [0, 1]"""
     p, calls = _provider(["\n" + REAL_FILTER_OUTPUT_WITH_EXPLANATION])
     assert p.filter_docs_by_relevance("看下这个线程信息", _candidates(5), max_docs=3) == [0, 1]
-    # 子调用参数：有 system、temperature=0、以 prefill 结尾
+    # 子调用参数：有 system、以 prefill 结尾
     assert calls[0]["system"] is _DOC_FILTER_SYSTEM_PROMPT
-    assert calls[0]["temperature"] == 0
     assert calls[0]["messages"][-1]["content"] == _DOC_FILTER_PREFILL
 
 
