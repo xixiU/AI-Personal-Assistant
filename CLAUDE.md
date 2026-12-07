@@ -33,8 +33,7 @@
 
 ### Git 规范
 - 提交信息格式: `feat/fix/refactor: 简短描述`
-- 新功能必须创建分支，测试后合并
-- 禁止直接 push 到 main（CI/CD 保护）
+- 直接main开发
 
 ### 安全规范
 - 密码使用 bcrypt 加密存储
