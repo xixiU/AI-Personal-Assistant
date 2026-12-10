@@ -253,8 +253,8 @@ def test_openai_no_log_payload_byte_identical():
                 "role": "system",
                 "content": (
                     ai_provider.ANSWER_PERSPECTIVE_PROMPT + "\n\nDOC\n\n"
-                    "请基于以上文档内容回答用户的问题。如果文档中没有相关信息，请如实告知。\n"
-                    "回答完成后，在末尾附加参考文档链接（除非用户明确要求不附加），格式如下：\n"
+                    "请基于以上文档回答，文档中没有相关信息时如实告知。\n"
+                    "末尾附参考文档链接（用户明确不要时除外），格式：\n"
                     "---\n"
                     "📎 参考文档：\n"
                     "- [文档标题](原文链接)"
