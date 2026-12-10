@@ -140,7 +140,7 @@
         }
 
         .messages-inner {
-            max-width: 768px;
+            max-width: min(1100px, 90%);
             margin: 0 auto;
             padding: 24px;
         }
@@ -306,7 +306,7 @@
         }
 
         .input-inner {
-            max-width: 768px;
+            max-width: min(1100px, 90%);
             margin: 0 auto;
         }
 
@@ -1092,18 +1092,23 @@
             }
         });
 
-        function showTyping() {
+        function showTyping(text = '') {
             const msg = document.createElement('div');
             msg.className = 'message assistant';
             msg.id = 'typingMsg';
+            const content = text || '<div class="typing-dots"><span></span><span></span><span></span></div>';
             msg.innerHTML = `
                 <div class="message-avatar">⚖</div>
                 <div class="message-body">
-                    <div class="message-content">
-                        <div class="typing-dots"><span></span><span></span><span></span></div>
-                    </div>
+                    <div class="message-content" id="typingContent">${content}</div>
                 </div>`;
             messagesInner.appendChild(msg);
+            chatMessages.scrollTop = chatMessages.scrollHeight;
+        }
+
+        function updateTyping(text) {
+            const el = document.getElementById('typingContent');
+            if (el) el.textContent = text;
             chatMessages.scrollTop = chatMessages.scrollHeight;
         }
 
@@ -1174,6 +1179,92 @@
             showTyping();
 
             try {
+                // 优先尝试 stream 接口
+                const streamResp = await fetch('/api/chat/stream', {
+                    method: 'POST',
+                    headers: authHeaders(),
+                    credentials: 'same-origin',
+                    body: JSON.stringify(reqBody)
+                });
+
+                // 404 或服务端不支持 SSE 时退回同步接口
+                if (streamResp.status === 404) {
+                    hideTyping();
+                    await _fallbackToSync(reqBody);
+                    return;
+                }
+
+                checkUnauthorized(streamResp);
+                if (!streamResp.ok) {
+                    hideTyping();
+                    const err = await streamResp.json();
+                    throw new Error(err.error || err.message || '请求失败');
+                }
+
+                // 解析 SSE
+                const reader = streamResp.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+                let recordId = null;
+
+                while (true) {
+                    const {done, value} = await reader.read();
+                    if (done) break;
+
+                    buffer += decoder.decode(value, {stream: true});
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop() || '';  // 保留未完成的行
+
+                    let currentEvent = '';
+                    let currentData = '';
+                    for (const line of lines) {
+                        if (line.startsWith('event:')) {
+                            currentEvent = line.slice(6).trim();
+                        } else if (line.startsWith('data:')) {
+                            currentData = line.slice(5).trim();
+                        } else if (line === '' && currentEvent && currentData) {
+                            // 完整事件
+                            try {
+                                const evt = JSON.parse(currentData);
+                                if (currentEvent === 'progress') {
+                                    updateTyping(`🔍 正在排查…（第 ${evt.step} 步：调用 ${evt.tool}）`);
+                                } else if (currentEvent === 'done') {
+                                    hideTyping();
+                                    addMessage('assistant', evt.reply, null, evt.record_id);
+                                    recordId = evt.record_id;
+                                } else if (currentEvent === 'error') {
+                                    hideTyping();
+                                    showError(evt.error);
+                                }
+                            } catch (e) {
+                                console.warn('SSE parse error:', e, currentData);
+                            }
+                            currentEvent = '';
+                            currentData = '';
+                        }
+                    }
+                }
+
+            } catch (err) {
+                hideTyping();
+                // 网络错误或连接中断，退回同步接口
+                if (err.name === 'TypeError' || err.message.includes('stream')) {
+                    console.warn('Stream 失败，退回同步接口:', err);
+                    await _fallbackToSync(reqBody);
+                } else {
+                    showError(err.message);
+                }
+            } finally {
+                chatInput.disabled = false;
+                sendBtn.disabled = false;
+                chatInput.focus();
+            }
+        }
+
+        async function _fallbackToSync(reqBody) {
+            // 退回同步接口
+            showTyping();
+            try {
                 const resp = await fetch('/api/chat', {
                     method: 'POST',
                     headers: authHeaders(),
@@ -1187,15 +1278,10 @@
                     throw new Error(err.error || err.message || '请求失败');
                 }
                 const data = await resp.json();
-                // record_id 由后端返回，用于关联反馈（可能为 null）
                 addMessage('assistant', data.reply, null, data.record_id);
             } catch (err) {
                 hideTyping();
                 showError(err.message);
-            } finally {
-                chatInput.disabled = false;
-                sendBtn.disabled = false;
-                chatInput.focus();
             }
         }
 

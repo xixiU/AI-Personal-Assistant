@@ -21,6 +21,9 @@ class GitTools:
     # None 表示尚未探测
     _pcre_supported: Optional[bool] = None
 
+    # 正则元字符：query 不含这些时按固定字符串（-F）搜，最快也最不会误伤
+    _REGEX_META = frozenset(".^$*+?()[]{}|\\")
+
     def __init__(self, repo_path: str, default_ref: str = "origin/main"):
         """
         初始化 Git 工具
@@ -208,19 +211,25 @@ class GitTools:
         """
         探测当前 git 是否支持 grep -P（结果进程级缓存）。
 
-        用一个只有 PCRE 才认的模式对暂存区跑一次：退出码 0/1（有/无匹配）说明支持；
+        用一个只有 PCRE 才认的模式执行 git grep -P，并限定到不存在的 pathspec，
+        不扫描任何文件（git 仍会编译模式）：退出码 0/1 说明支持；
         128 说明没编译 libpcre2 或不认 -P。--cached 不依赖 HEAD，空仓库也能探测。
-        超时不缓存，下次再探。
+        超时也缓存为不支持，不再重复探测。
         """
+        # 防回归：原探测对整个暂存区跑一个几乎匹配所有行的模式，大仓库稳定 10 秒超时，
+        # 且超时不缓存 → 每次 search_code 都白等 10 秒。现在限定到一个不存在的路径：
+        # git 仍会编译模式（不支持 -P 照样 128），但不扫描任何文件，毫秒级返回。
+        # 超时也缓存为不支持，绝不再每次重探。
         if GitTools._pcre_supported is None:
             try:
                 self._run_git_command(
-                    ["grep", "-P", "-q", "-e", r"(?i)\d(?:x)*?", "--cached"], timeout=10)
+                    ["grep", "-P", "-q", "-e", r"(?i)\d(?:x)*?", "--cached",
+                     "--", ":(literal)__ai_assistant_pcre_probe__/none"], timeout=5)
                 GitTools._pcre_supported = True
             except subprocess.CalledProcessError:
                 GitTools._pcre_supported = False
             except subprocess.TimeoutExpired:
-                return False
+                GitTools._pcre_supported = False
             logger.info(f"git grep -P 支持情况: {GitTools._pcre_supported}")
         return GitTools._pcre_supported
 
@@ -528,16 +537,21 @@ class GitTools:
             (输出文本, 实际使用的策略名, 第 3 级使用的关键词列表)
         """
         attempts = []
-        if self._pcre_available():
-            attempts.append(("pcre", "-P", [query]))
-        ere = self._perl_to_ere(query)
-        if ere is not None:
-            attempts.append(("ere", "-E", [ere]))
-        keywords = self._extract_keywords(query)
-        if keywords:
-            attempts.append(("keywords", "-F", keywords))
+        keywords: List[str] = []
+        if not self._has_regex_meta(query):
+            # 普通关键词：固定字符串搜索，不探测 PCRE、不走正则引擎
+            attempts.append(("fixed", "-F", [query]))
         else:
-            attempts.append(("literal", "-F", [query]))
+            if self._pcre_available():
+                attempts.append(("pcre", "-P", [query]))
+            ere = self._perl_to_ere(query)
+            if ere is not None:
+                attempts.append(("ere", "-E", [ere]))
+            keywords = self._extract_keywords(query)
+            if keywords:
+                attempts.append(("keywords", "-F", keywords))
+            else:
+                attempts.append(("literal", "-F", [query]))
 
         last_error = None
         for strategy, flag, patterns in attempts:
@@ -555,6 +569,33 @@ class GitTools:
                 logger.info(f"grep 策略 {strategy} 无法执行该模式，降级: query='{query}'")
                 last_error = e
         raise last_error
+
+    @classmethod
+    def _has_regex_meta(cls, query: str) -> bool:
+        return any(ch in cls._REGEX_META for ch in query)
+
+    @classmethod
+    def _check_query(cls, query: str) -> Optional[str]:
+        """
+        拦截空的、过短的、过宽的 query，返回给 AI 的提示；可执行时返回 None。
+
+        过宽判定：去掉 \\d \\w 等转义类与 (?i)/(?: 组头后，剩下的字面字符太少
+        （汉字按 2 计，<3 视为过宽）。这类模式几乎匹配每一行，只会超时或刷屏。
+        """
+        q = (query or "").strip()
+        if not q:
+            return "query 为空，请提供具体的类名、函数名、字段名或报错文案。"
+        if not cls._has_regex_meta(q):
+            if len(q) < 2:
+                return "关键词过短，会匹配大量无关代码，请换成更具体的关键词重试。"
+            return None
+        stripped = re.sub(r"\\[A-Za-z]|\(\?[A-Za-z<>=!:-]*", "", q)
+        weight = sum(2 if "\u4e00" <= ch <= "\u9fff" else 1 for ch in stripped if ch.isalnum())
+        if weight < 3:
+            return ("正则过宽（几乎没有字面内容，会匹配整个仓库并超时），已拒绝执行。"
+                    "请换成具体的类名/函数名/字段名/报错文案，优先使用不带正则符号的普通关键词，"
+                    "必要时加 path_filter 限定目录或文件类型。")
+        return None
 
     @staticmethod
     def _strategy_notice(strategy: str, keywords: List[str]) -> Optional[str]:
@@ -600,14 +641,31 @@ class GitTools:
         if not self._validate_ref(ref):
             return {"error": f"无效的 ref: {ref}", "results": []}
 
+        reject = self._check_query(query)
+        if reject:
+            logger.info(f"search_code 拒绝过宽/无效 query: query='{query}'")
+            return {"query": query, "ref": ref, "error": "invalid_query",
+                    "notice": reject, "results": [], "total": 0}
+
         try:
             args_prefix = ["-n", "-i"]
             if context > 0:
                 args_prefix += ["-C", str(context)]
 
             pathspecs = self._normalize_pathspec(path_filter) if path_filter else []
-            output, strategy, keywords = self._grep_with_fallback(
-                args_prefix, query, ref, pathspecs)
+            try:
+                output, strategy, keywords = self._grep_with_fallback(
+                    args_prefix, query, ref, pathspecs)
+            except subprocess.TimeoutExpired:
+                # 防回归：超时不能只抛原始异常，AI 拿到 "timed out" 不知道该怎么调整
+                logger.warning(f"search_code 超时: query='{query}', path_filter={path_filter}")
+                return {
+                    "query": query, "ref": ref, "error": "search_timeout",
+                    "notice": ("搜索超时，结果为空不代表代码里没有。请缩小范围重试："
+                               "换更具体的关键词（类名/函数名/报错文案），去掉宽泛正则，"
+                               "并用 path_filter 限定目录或文件类型（如 'src/main/java' 或 '*.java'）。"),
+                    "results": [], "total": 0,
+                }
             # 降级说明放在 results 前面，让 AI 先看到"实际是怎么搜的"
             meta = {"query": query, "ref": ref, "strategy": strategy}
             notice = self._strategy_notice(strategy, keywords)

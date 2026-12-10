@@ -8,7 +8,7 @@ import binascii
 import hmac
 import queue
 import re
-from flask import Flask, request, jsonify, send_from_directory
+from flask import Flask, request, jsonify, send_from_directory, Response
 from loguru import logger
 from typing import Any, List, Optional, Tuple
 import os
@@ -167,6 +167,13 @@ class WebhookServer:
                 "/api/feedback",
                 "feedback",
                 self.handle_feedback,
+                methods=["POST"]
+            )
+
+            self.app.add_url_rule(
+                "/api/chat/stream",
+                "chat_stream",
+                self.handle_chat_stream,
                 methods=["POST"]
             )
 
@@ -921,9 +928,78 @@ class WebhookServer:
 
         return contents, None
 
+    def _prepare_web_chat_request(self, data: dict) -> Tuple[Optional[tuple], Optional[tuple]]:
+        """
+        Web 聊天请求公共预处理：登录检查、参数校验、日志文件落地、构建用户消息。
+
+        返回 ((user, session_id, user_message, context_messages), None) 或 (None, (error_response, status))。
+
+        Returns:
+            成功: ((user, session_id, user_message, context_messages), None)
+            失败: (None, (json_response, status_code))
+        """
+        from ai_assistant.core.models import Message, Content
+        from datetime import datetime
+
+        # 检查登录状态
+        user, error_resp = self._check_login()
+        if error_resp:
+            return None, error_resp
+
+        if not data:
+            return None, (jsonify({"error": "Empty request"}), 400)
+
+        user_text = data.get("message", "")
+        session_id = data.get("session_id", "web-default")
+        image_data = data.get("image")  # {"data": base64, "media_type": "image/png"}
+        files = data.get("files")  # [{"name": "app.log", "data": base64}]
+
+        # session_id 会作为日志文件落地的子目录名，限制格式避免在落地目录下
+        # 被任意构造的字符串刷出大量子目录（路径穿越本身已由 sanitize_filename 挡住）
+        if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
+            return None, (jsonify({"error": "Invalid session_id"}), 400)
+
+        if not user_text and not image_data and not files:
+            return None, (jsonify({"error": "Missing message, image or files"}), 400)
+
+        if not self.ai_provider or not self.context_manager:
+            return None, (jsonify({"error": "AI components not initialized"}), 500)
+
+        # 日志文件落地（校验失败直接 400，给出可读原因，不抛 500）
+        log_contents, file_error = self._collect_web_log_files(session_id, files)
+        if file_error:
+            logger.warning(f"Web 上传文件校验失败: session={session_id}, reason={file_error}")
+            return None, (jsonify({"error": file_error}), 400)
+
+        # 文件消息常无文字，补一句默认提问，避免 AI 收到空 query
+        if not user_text and log_contents:
+            user_text = _DEFAULT_LOG_FILE_QUESTION
+
+        # 构建用户消息内容（顺序与飞书侧一致：image → log_file → text）
+        contents = []
+        if image_data:
+            contents.append(Content(type="image", data=image_data))
+        contents.extend(log_contents)
+        if user_text:
+            contents.append(Content(type="text", data=user_text))
+
+        user_message = Message(
+            role="user",
+            content=contents,
+            timestamp=datetime.now()
+        )
+
+        # 添加到上下文
+        self.context_manager.add_message(session_id, user_message)
+
+        # 获取上下文消息
+        context_messages = self.context_manager.get_context(session_id)
+
+        return (user, session_id, user_message, context_messages), None
+
     def handle_chat(self):
         """
-        处理 Web 聊天请求（需要登录）
+        处理 Web 聊天请求（需要登录）——同步版本
 
         请求格式：
         {
@@ -952,60 +1028,12 @@ class WebhookServer:
         from datetime import datetime
 
         try:
-            # 检查登录状态
-            user, error_resp = self._check_login()
-            if error_resp:
-                return error_resp
-
             data = request.get_json()
-            if not data:
-                return jsonify({"error": "Empty request"}), 400
+            result, error = self._prepare_web_chat_request(data)
+            if error:
+                return error
 
-            user_text = data.get("message", "")
-            session_id = data.get("session_id", "web-default")
-            image_data = data.get("image")  # {"data": base64, "media_type": "image/png"}
-            files = data.get("files")  # [{"name": "app.log", "data": base64}]
-
-            # session_id 会作为日志文件落地的子目录名，限制格式避免在落地目录下
-            # 被任意构造的字符串刷出大量子目录（路径穿越本身已由 sanitize_filename 挡住）
-            if not isinstance(session_id, str) or not _SESSION_ID_RE.match(session_id):
-                return jsonify({"error": "Invalid session_id"}), 400
-
-            if not user_text and not image_data and not files:
-                return jsonify({"error": "Missing message, image or files"}), 400
-
-            if not self.ai_provider or not self.context_manager:
-                return jsonify({"error": "AI components not initialized"}), 500
-
-            # 日志文件落地（校验失败直接 400，给出可读原因，不抛 500）
-            log_contents, file_error = self._collect_web_log_files(session_id, files)
-            if file_error:
-                logger.warning(f"Web 上传文件校验失败: session={session_id}, reason={file_error}")
-                return jsonify({"error": file_error}), 400
-
-            # 文件消息常无文字，补一句默认提问，避免 AI 收到空 query
-            if not user_text and log_contents:
-                user_text = _DEFAULT_LOG_FILE_QUESTION
-
-            # 构建用户消息内容（顺序与飞书侧一致：image → log_file → text）
-            contents = []
-            if image_data:
-                contents.append(Content(type="image", data=image_data))
-            contents.extend(log_contents)
-            if user_text:
-                contents.append(Content(type="text", data=user_text))
-
-            user_message = Message(
-                role="user",
-                content=contents,
-                timestamp=datetime.now()
-            )
-
-            # 添加到上下文
-            self.context_manager.add_message(session_id, user_message)
-
-            # 获取上下文消息
-            context_messages = self.context_manager.get_context(session_id)
+            user, session_id, user_message, context_messages = result
 
             # 调用 AI 生成回复（返回回复文本 + chat_history 记录主键）
             # web 端：user 是登录用户的 dict，包含 user_id、username 等字段
@@ -1043,6 +1071,224 @@ class WebhookServer:
             return jsonify({"error": str(e)}), 500
 
     def handle_feishu_card(self):
+        """
+        处理飞书卡片交互事件（按钮点击）
+
+        处理 card.action.trigger 事件，提取反馈信息并调用 feishu_bot 的处理方法
+        """
+        try:
+            data = request.get_json()
+            if not data:
+                logger.warning("Empty card action data received")
+                return jsonify({}), 200
+
+            # 同样不 dump 密文正文（上千字符不可读），只记录是否加密与长度
+            card_cipher = data.get("encrypt") if isinstance(data, dict) else None
+            if isinstance(card_cipher, str):
+                logger.info(f"📨 Card action received: encrypted=yes, cipher_len={len(card_cipher)}")
+            else:
+                logger.info("📨 Card action received: encrypted=no")
+            # 同 /webhook/feishu：明文模式下 str(data)[:500] 会把 verification_token
+            # 原值和用户内容一起打进日志。两个端点必须用同一套摘要，只改一处
+            # 会把凭据泄漏留在这里（鉴权绕过当初就是这么漏的，见上面 eddce98 的注释）。
+            logger.debug("📨 Card raw payload(摘要): {}", summarize_obj(data))
+
+            # 同一道强制鉴权门禁。这个端点原本也是「带 encrypt 才解密」的条件分支，
+            # 伪造的明文卡片事件能直接驱动 process_card_action（伪造点赞/点踩、
+            # 以任意 open_id 提交反馈）。防回归：两个端点的鉴权必须共用同一个函数，
+            # 只修 /webhook/feishu 会把绕过口留在这里。
+            data, auth_error = self._authenticate_feishu_payload(data)
+            if auth_error:
+                logger.error(f"🚫 Card action 鉴权失败，已拒绝: {auth_error}")
+                return jsonify({"error": "unauthorized"}), _AUTH_FAILED_STATUS
+
+            # 验证事件类型
+            event_type = data.get("header", {}).get("event_type", "")
+            if event_type != "card.action.trigger":
+                logger.warning(f"Unexpected event type: {event_type}")
+                return jsonify({}), 200
+
+            # 调用 feishu_bot 处理卡片交互，拿到响应体（toast 或表单卡片）
+            if self.feishu_adapter:
+                response_body = self.feishu_adapter.process_card_action(data) or {}
+            else:
+                logger.error("Feishu adapter not set")
+                response_body = {}
+
+            # 返回响应体给飞书（toast 提示 / 表单卡片 / 空 dict）
+            return jsonify(response_body), 200
+
+        except Exception as e:
+            logger.error(f"Error handling card action: {e}", exc_info=True)
+            return jsonify({}), 200
+
+    def handle_chat_stream(self):
+        """
+        处理 Web 聊天请求（流式推送进度）
+
+        返回 text/event-stream（Server-Sent Events）：
+        - progress 事件: {"step": N, "tool": "工具名"}
+        - done 事件: {"reply": "...", "session_id": "...", "record_id": "..."}
+        - error 事件: {"error": "错误信息"}
+
+        请求格式与 handle_chat 完全一致。
+
+        注意：
+        - provider 是单例、会被并发调用，回调不能挂到 self 上（与 log_tools 同理）。
+        - 回调必须在工作线程里 set/reset，不能在主线程设（线程池不继承 ContextVar）。
+        - 用户中途断开时，工作线程照常跑完并写 assistant 消息（metadata 必带，原因见
+          handle_chat 的注释）。
+        """
+        from ai_assistant.core.models import Message, Content
+        from datetime import datetime
+        from ai_assistant.core.progress_context import set_progress_callback, reset_progress_callback
+        from ai_assistant.core.trace_context import set_trace_id, generate_trace_id
+        import queue
+        import threading
+        import time as time_mod
+        import json
+
+        try:
+            data = request.get_json()
+            result, error = self._prepare_web_chat_request(data)
+            if error:
+                return error
+
+            user, session_id, user_message, context_messages = result
+            user_id = user.get("user_id", "") if user else ""
+            user_name = user.get("username", "") if user else ""
+
+            # 进度事件队列（按请求隔离，不能挂到 self 上）
+            progress_queue: "queue.Queue[dict]" = queue.Queue()
+            call_done = threading.Event()
+            call_result = {}  # {"reply": ..., "record_id": ..., "metadata": ..., "error": ...}
+
+            def _worker():
+                """
+                工作线程：设置回调、调用 AI、写回上下文。
+
+                回调必须在本线程里 set/reset（ContextVar 按线程隔离），设在主线程无效。
+                call 结束后 finally 里 reset，防止线程池复用线程时串到下一个请求。
+                异常不外抛，只写进 call_result 让生成器推 error 事件。
+                """
+                # 继承主线程的 trace_id（线程池不会自动继承 ContextVar）
+                from ai_assistant.core.trace_context import get_trace_id
+                parent_trace = get_trace_id()
+                if parent_trace and parent_trace != "-":
+                    set_trace_id(parent_trace)
+
+                progress_token = None
+                try:
+                    # 进度回调：只往本请求的队列里写
+                    step_counter = {"n": 0}
+
+                    def _callback(stage: str, detail: str) -> None:
+                        step_counter["n"] += 1
+                        progress_queue.put({"type": "progress", "step": step_counter["n"], "tool": detail})
+
+                    progress_token = set_progress_callback(_callback)
+
+                    # 调用 AI
+                    reply, record_id, metadata = self.ai_provider.call(
+                        context_messages,
+                        session_id=session_id,
+                        source="web",
+                        user_id=user_id,
+                        user_name=user_name,
+                    )
+
+                    # 将 AI 回复添加到上下文（metadata 必带，原因见 handle_chat 注释）
+                    ai_message = Message(
+                        role="assistant",
+                        content=[Content(type="text", data=reply)],
+                        timestamp=datetime.now(),
+                        metadata=metadata
+                    )
+                    self.context_manager.add_message(session_id, ai_message)
+
+                    call_result["reply"] = reply
+                    call_result["record_id"] = record_id
+                    call_result["metadata"] = metadata
+
+                except Exception as exc:
+                    logger.error(f"Web stream call 失败: {exc}", exc_info=True)
+                    call_result["error"] = str(exc)
+                finally:
+                    if progress_token is not None:
+                        reset_progress_callback(progress_token)
+                    call_done.set()
+
+            # 启动工作线程
+            worker_thread = threading.Thread(target=_worker, daemon=True)
+            worker_thread.start()
+
+            def _generate():
+                """
+                生成器：从队列取进度事件推送，call 结束时推 done/error 事件。
+
+                waitress 默认 send_bytes=1（write_soon 一次数据就尝试 flush），不会攒批，
+                但响应头必须加 X-Accel-Buffering: no 防止 nginx 等网关缓存。
+                没有事件时每约 15 秒发一次心跳注释（防止连接超时）。
+                """
+                try:
+                    last_heartbeat = time_mod.time()
+                    heartbeat_interval = 15.0
+
+                    while not call_done.is_set():
+                        try:
+                            evt = progress_queue.get(timeout=1.0)
+                            yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode('utf-8')
+                            last_heartbeat = time_mod.time()
+                        except queue.Empty:
+                            now = time_mod.time()
+                            if now - last_heartbeat >= heartbeat_interval:
+                                yield b": heartbeat\n\n"
+                                last_heartbeat = now
+
+                    # 工作线程结束，推最终事件
+                    # 先清空队列里未推送的进度
+                    while not progress_queue.empty():
+                        try:
+                            evt = progress_queue.get_nowait()
+                            yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode('utf-8')
+                        except queue.Empty:
+                            break
+
+                    if "error" in call_result:
+                        from ai_assistant.core.ai_provider import DocIndexingInProgressError
+                        exc_msg = call_result["error"]
+                        # DocIndexingInProgressError 转成友好提示
+                        if "DocIndexingInProgressError" in exc_msg or "文档索引正在更新" in exc_msg:
+                            evt = {"type": "error", "error": "📚 文档索引正在更新中，请稍后（约1-2分钟）再试，或者您可以先问我通用技术问题。"}
+                        else:
+                            evt = {"type": "error", "error": exc_msg}
+                        yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode('utf-8')
+                    else:
+                        evt = {
+                            "type": "done",
+                            "reply": call_result.get("reply", ""),
+                            "session_id": session_id,
+                            "record_id": call_result.get("record_id")
+                        }
+                        yield f"event: {evt['type']}\ndata: {json.dumps(evt, ensure_ascii=False)}\n\n".encode('utf-8')
+
+                except GeneratorExit:
+                    # 客户端断开连接：工作线程照常跑完（已经在后台），这里只记日志
+                    logger.info(f"Web stream 客户端断开: session={session_id}")
+                except Exception as e:
+                    logger.error(f"Web stream 生成器异常: {e}", exc_info=True)
+
+            # 返回流式响应
+            # Cache-Control: no-cache 防止浏览器缓存流
+            # X-Accel-Buffering: no 防止 nginx 等网关缓存（nginx 默认会攒到 proxy_buffer_size 再推）
+            response = Response(_generate(), content_type='text/event-stream; charset=utf-8')
+            response.headers['Cache-Control'] = 'no-cache'
+            response.headers['X-Accel-Buffering'] = 'no'
+            return response
+
+        except Exception as e:
+            logger.error(f"Error handling chat stream request: {e}")
+            return jsonify({"error": str(e)}), 500
         """
         处理飞书卡片交互事件（按钮点击）
 

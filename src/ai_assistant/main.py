@@ -147,6 +147,16 @@ class AIAssistant:
             "subcall_timeout": self.config.ai_secondary_subcall_timeout,
         }
 
+        # 防回归：ai.primary.model 被注释掉时会静默回落到 config.py 的默认值
+        # gpt-4-vision-preview（OpenAI 模型名），发往 Anthropic 网关必报 5xx，
+        # 现场表现为"每条消息都先失败再回退二级模型"。启动时就喊出来。
+        _primary_model = str(self.config.ai_primary_model or "")
+        if provider_type == "anthropic" and _primary_model.lower().startswith(("gpt-", "o1", "o3")):
+            logger.warning(
+                f"ai.primary.model={_primary_model} 看起来是 OpenAI 模型名，但 provider=anthropic；"
+                f"请检查 config.yaml 的 ai.primary.model 是否漏配或被注释"
+            )
+
         if provider_type == "anthropic":
             from ai_assistant.providers.anthropic_provider import AnthropicProvider
             self.ai_provider = AnthropicProvider(

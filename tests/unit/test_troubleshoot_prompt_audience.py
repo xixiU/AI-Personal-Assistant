@@ -141,9 +141,16 @@ def test_agentic_system_prompt_prefers_config_data_and_ops_audience(provider_and
         assert old not in system, ascii(old)
 
 
-def test_rag_system_prompt_targets_ops_audience(provider_and_calls):
-    """RAG 问答提示词：咨询类问题面向交付运维回答，不大段贴代码"""
+def test_rag_system_prompt_targets_ops_audience(provider_and_calls, monkeypatch):
+    """RAG 问答提示词：咨询类问题面向交付运维回答，不大段贴代码
+
+    本用例只测 RAG system prompt，与质量降级无关，因此显式关掉降级。
+    doc_context="" 时 _should_fallback_to_operations 必返回 True（doc_count==0）。
+    修复前降级被运维鉴权误拦（fallback=denied）才保持 mode=rag，用例是"假绿"；
+    降级去掉运维鉴权后会进入 agentic。不要靠恢复鉴权让本用例变绿。
+    """
     provider, calls, user_msg = provider_and_calls
+    monkeypatch.setattr(provider, "_should_fallback_to_operations", lambda *a, **k: False)
 
     _, metadata = provider._send_with_context_standard(
         [user_msg("法院基础数据怎么初始化")],
@@ -151,6 +158,7 @@ def test_rag_system_prompt_targets_ops_audience(provider_and_calls):
     )
 
     assert metadata["mode"] == "rag"
+    assert len(calls) == 1, "只应有 RAG 那一次模型调用"
     system = calls[0]["system"]
     # 与 OpenAI 通道共用同一常量，防止两边文案漂移
     from ai_assistant.core.ai_provider import ANSWER_PERSPECTIVE_PROMPT

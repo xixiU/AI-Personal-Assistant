@@ -424,7 +424,6 @@ ai:
     model: "claude-3-5-sonnet-20241022"
   
   timeout: 90                 # API 超时（秒）
-  multimodal: false           # 是否启用多模态（图片输入）
 ```
 
 #### 飞书 Bot

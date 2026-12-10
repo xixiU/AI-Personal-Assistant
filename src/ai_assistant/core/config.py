@@ -52,8 +52,6 @@ class Config:
     ai_primary_api_key: str = ""
     ai_primary_model: str = "gpt-4-vision-preview"
     ai_timeout: int = 30
-    ai_multimodal: bool = False
-
     # 二级模型配置（可选，用于简单判定和文档查找）
     ai_secondary_provider: str = ""
     ai_secondary_base_url: str = ""
@@ -251,7 +249,6 @@ class Config:
                 )
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
-            config.ai_multimodal = data["ai"].get("multimodal", config.ai_multimodal)
 
         # 解析飞书文档配置
         if "feishu_docs" in data:

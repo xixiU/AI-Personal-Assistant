@@ -45,6 +45,24 @@ from ai_assistant.core.models import Content, Message
 from ai_assistant.providers.anthropic_provider import AnthropicProvider
 
 
+@pytest.fixture(autouse=True)
+def _paramiko_stub(monkeypatch):
+    """
+    _current_turn_has_readable_log 会延迟导入 tools/__init__ → paramiko。
+    运行环境没装 paramiko 时用 monkeypatch 临时挂桩，用例结束自动撤掉。
+
+    防回归：不要依赖其他测试文件在顶层留下的 paramiko 桩。曾因此出现
+    test_inherit_disabled_when_tools_off "全量绿、单独跑红"的假绿。
+    """
+    try:
+        import paramiko  # noqa: F401
+    except ImportError:
+        stub = types.ModuleType("paramiko")
+        stub.__getattr__ = lambda _attr: Mock()  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "paramiko", stub)
+    yield
+
+
 @pytest.fixture
 def provider():
     """两种工具模式都启用的 provider"""

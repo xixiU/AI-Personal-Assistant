@@ -196,6 +196,72 @@ def _describe_content(content: Any) -> str:
     return f"<{type(content).__name__}>"
 
 
+# ========== 图片被模型拒绝时的降级 ==========
+# 防回归：不要再加「是否读图」的配置开关（原读图开关已删除）。
+# 图片一律照常发给模型；只有模型/网关明确因图片拒绝（400 / invalid_request，
+# 错误信息含 image 等关键字）时，才把图片换成占位文本、只重试一次。
+# 开关关着，支持读图的模型也看不到截图；开着，又挡不住不支持读图的网关报 400。
+IMAGE_UNSUPPORTED_PLACEHOLDER = "[图片无法识别，已忽略]"
+_IMAGE_ERROR_KEYWORDS = ("image", "vision", "图片", "图像")
+
+
+def is_image_rejection_error(error: Exception) -> bool:
+    """
+    判断上游错误是否因图片输入被拒（400 / invalid_request，且错误信息含图片关键字）
+
+    Args:
+        error: 上游抛出的异常（通常是 anthropic.APIStatusError）
+
+    Returns:
+        True 表示应把图片换成占位文本重试一次
+    """
+    parts = [str(error), str(getattr(error, "message", "") or "")]
+    body = getattr(error, "body", None)
+    if body:
+        parts.append(str(body))
+    text = " ".join(parts).lower()
+    is_bad_request = getattr(error, "status_code", None) == 400 or "invalid_request" in text
+    return is_bad_request and any(k in text for k in _IMAGE_ERROR_KEYWORDS)
+
+
+def _replace_image_blocks(blocks: Any) -> int:
+    """就地替换 content 块列表中的 image 块（含 tool_result 内嵌的），返回替换数"""
+    if not isinstance(blocks, list):
+        return 0
+    replaced = 0
+    for i, block in enumerate(blocks):
+        if not isinstance(block, dict):
+            continue
+        if block.get("type") == "image":
+            blocks[i] = {"type": "text", "text": IMAGE_UNSUPPORTED_PLACEHOLDER}
+            replaced += 1
+        elif block.get("type") == "tool_result":
+            replaced += _replace_image_blocks(block.get("content"))
+    return replaced
+
+
+def replace_images_with_placeholder(api_messages: Any) -> int:
+    """
+    把即将发给上游的 messages 中的图片就地换成占位文本
+
+    必须就地修改：agentic / operations 多轮循环复用同一个 api_messages 列表，
+    若返回副本，下一轮又会带图触发 400，每轮白白多一次失败调用。
+
+    Args:
+        api_messages: 传给 client.messages.create(messages=...) 的那个列表
+
+    Returns:
+        替换的图片数量（0 表示没有图片可替换）
+    """
+    if not isinstance(api_messages, list):
+        return 0
+    replaced = 0
+    for msg in api_messages:
+        if isinstance(msg, dict):
+            replaced += _replace_image_blocks(msg.get("content"))
+    return replaced
+
+
 def describe_api_messages(api_messages: Any) -> str:
     """
     把即将发给上游的 messages 渲染成单行"结构骨架"，用于诊断 400。
@@ -766,6 +832,17 @@ class AnthropicProvider(AIProvider):
         else:
             logger.info("未配置二级模型，所有调用走主模型")
 
+        # 主模型熔断：主模型连续 _cb_threshold 次可回退错误（超时/连接/5xx）后，
+        # _cb_cooldown 秒内主回答直接走二级模型，免得每条消息都先白等一次失败。
+        # 冷却期满后放行一次主模型试探：成功即清零；失败因计数仍 >= 阈值会立即重新熔断。
+        # 防回归：熔断只影响 _call_with_retry（主回答），不影响子调用的回退方向。
+        import threading as _threading
+        self._cb_lock = _threading.Lock()
+        self._cb_failures = 0
+        self._cb_open_until = 0.0
+        self._cb_threshold = 3
+        self._cb_cooldown = 60.0
+
         # Git 工具（由外部注入）
         self.git_tools = None
         self.git_tools_enabled = False
@@ -836,6 +913,30 @@ class AnthropicProvider(AIProvider):
             and self.secondary_model != self.model
         )
 
+    def _primary_circuit_open(self) -> bool:
+        """主模型是否处于熔断冷却期（线程安全）。"""
+        with self._cb_lock:
+            return time.time() < self._cb_open_until
+
+    def _record_primary_failure(self) -> None:
+        """记录一次主模型可回退错误，达到阈值时打开熔断。"""
+        with self._cb_lock:
+            self._cb_failures += 1
+            if self._cb_failures >= self._cb_threshold:
+                self._cb_open_until = time.time() + self._cb_cooldown
+                logger.warning(
+                    f"主模型连续失败 {self._cb_failures} 次，熔断 {int(self._cb_cooldown)} 秒，"
+                    f"期间主回答直接走二级模型: model={self.model}"
+                )
+
+    def _record_primary_success(self) -> None:
+        """主模型调用成功，清零熔断计数。"""
+        with self._cb_lock:
+            if self._cb_failures:
+                logger.info(f"主模型恢复，熔断计数清零: model={self.model}")
+            self._cb_failures = 0
+            self._cb_open_until = 0.0
+
     def _call_secondary_fallback(
         self,
         mode: str,
@@ -885,14 +986,45 @@ class AnthropicProvider(AIProvider):
 
     def _call_with_retry(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
         """
-        带通用错误重试的 API 调用包装器
+        主回答模型调用的统一入口（agentic / standard / operations 三条路径共用）
+
+        在 _call_with_retry_core（临时错误重试、二级回退、refusal 截断）外再包一层图片降级：
+        模型/网关因图片返回 400 时，把 messages 里的图片换成占位文本，只重试一次；
+        其他 400、或没有图片可替换时，原样抛出原错误。
+
+        防回归：
+        1. 不要再加读图开关，图片一律照常发送；
+        2. 新增的主回答调用必须走这里，不要直接调 client.messages.create，
+           否则该路径的图片 400 会直接失败；
+        3. 只重试一次：替换后再失败的错误直接抛出，不再循环。
+
+        参数与返回值同 _call_with_retry_core。
+        """
+        try:
+            return self._call_with_retry_core(mode, doc_context, _refusal_retried, **api_kwargs)
+        except anthropic.APIStatusError as e:
+            if not is_image_rejection_error(e):
+                raise
+            replaced = replace_images_with_placeholder(api_kwargs.get("messages"))
+            if replaced == 0:
+                raise
+            logger.warning(
+                f"{mode} 模式模型拒绝图片输入，已将 {replaced} 张图片替换为占位文本后重试 1 次: "
+                f"status={getattr(e, 'status_code', '?')}"
+            )
+            return self._call_with_retry_core(mode, doc_context, _refusal_retried, **api_kwargs)
+
+    def _call_with_retry_core(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
+        """
+        带通用错误重试的 API 调用包装器（由 _call_with_retry 统一调用，外层负责图片降级）
 
         针对临时性错误（timeout、connection、5xx）重试 1 次：
           - 配了二级模型：改用二级模型重试 1 次（主/二级互为回退）；
           - 没配二级模型：间隔 2 秒后用主模型重试 1 次（原行为）。
         二级模型这次若也失败（含 400），以主模型原错误结束，不级联。
         SDK 自动重试已在 client 上关闭（max_retries=0），每条请求最多只多 1 次调用。
-        针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次。
+        针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次（见 _retry_on_refusal，
+        熔断期直接走二级模型时同样适用）。
         不重试的错误：auth、quota、rate_limit、400 等。
 
         Args:
@@ -908,6 +1040,28 @@ class AnthropicProvider(AIProvider):
         """
         use_secondary = self._has_secondary()
         last_error: Optional[Exception] = None
+
+        # 熔断期：直接用二级模型，不先调主模型。二级失败则回到下面的常规路径（主→二级），
+        # 保证熔断只会省时间，不会让本来能成功的请求失败。
+        # 防回归：熔断期的响应必须和常规路径走同一段 refusal 检查（_retry_on_refusal），
+        # 否则带 doc_context 的 refusal 不会截断文档重试。递归放在 try 之外，
+        # 避免重试里的异常被误判为"熔断期二级模型失败"再走一遍常规路径。
+        if use_secondary and self._primary_circuit_open():
+            sec_model = str(self.secondary_model)
+            sec_response = None
+            try:
+                sec_client = self.secondary_client.with_options(
+                    timeout=self.secondary_timeout, max_retries=0)
+                logger.info(f"{mode} 模式主模型熔断中，直接使用二级模型: model={sec_model}")
+                sec_response = sec_client.messages.create(**{**api_kwargs, "model": sec_model})
+            except Exception as e:
+                logger.warning(
+                    f"{mode} 模式熔断期二级模型失败，回到常规路径: error={type(e).__name__}")
+            if sec_response is not None:
+                retried = self._retry_on_refusal(
+                    sec_response, mode, doc_context, _refusal_retried, api_kwargs)
+                return retried if retried is not None else (sec_response, None)
+
         for attempt in range(2):
             try:
                 if attempt == 1 and use_secondary and last_error is not None:
@@ -915,35 +1069,13 @@ class AnthropicProvider(AIProvider):
                     response = self._call_secondary_fallback(mode, last_error, api_kwargs)
                 else:
                     response = self.client.messages.create(**api_kwargs)
+                    self._record_primary_success()
 
-                # 检查 refusal 响应（输入过大或触发安全过滤）
-                if response.stop_reason == "refusal" and not _refusal_retried and doc_context:
-                    logger.warning(
-                        f"{mode} 模式 refusal，尝试减少文档后重试, "
-                        f"input_tokens={response.usage.input_tokens}"
-                    )
-
-                    # 截断文档（只保留前 2 篇）
-                    truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
-
-                    if truncated_context and truncated_context != doc_context:
-                        logger.info(f"{mode} 模式已截取前 2 篇文档，重新发送请求")
-
-                        # 替换 system 中的文档部分
-                        original_system = api_kwargs.get("system", "")
-                        if original_system and doc_context in original_system:
-                            new_system = original_system.replace(doc_context, truncated_context)
-                            api_kwargs["system"] = new_system
-
-                        # 递归调用自己，标记已重试
-                        return self._call_with_retry(
-                            mode=mode,
-                            doc_context=truncated_context,
-                            _refusal_retried=True,
-                            **api_kwargs
-                        )
-                    else:
-                        logger.warning(f"{mode} 模式 refusal，但文档已经很少或无法截断")
+                # 检查 refusal 响应（输入过大或触发安全过滤），与熔断期路径共用同一逻辑
+                retried = self._retry_on_refusal(
+                    response, mode, doc_context, _refusal_retried, api_kwargs)
+                if retried is not None:
+                    return retried
 
                 # 正常响应或 refusal 无法重试
                 return response, None
@@ -951,6 +1083,7 @@ class AnthropicProvider(AIProvider):
             except anthropic.APITimeoutError as e:
                 if attempt == 0:
                     last_error = e
+                    self._record_primary_failure()
                     if not use_secondary:
                         logger.warning(f"{mode} 模式 API 请求超时，2 秒后重试")
                         time.sleep(2)
@@ -968,6 +1101,7 @@ class AnthropicProvider(AIProvider):
             except anthropic.APIConnectionError as e:
                 if attempt == 0:
                     last_error = e
+                    self._record_primary_failure()
                     if not use_secondary:
                         logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {e}")
                         time.sleep(2)
@@ -986,6 +1120,7 @@ class AnthropicProvider(AIProvider):
                 # 5xx 错误可重试
                 if e.status_code >= 500 and attempt == 0:
                     last_error = e
+                    self._record_primary_failure()
                     if not use_secondary:
                         logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
                         time.sleep(2)
@@ -997,6 +1132,45 @@ class AnthropicProvider(AIProvider):
 
                 # 其他错误不重试，直接向上抛出让调用方处理
                 raise
+
+    def _retry_on_refusal(self, response, mode: str, doc_context: Optional[str],
+                          _refusal_retried: bool, api_kwargs: Dict[str, Any]):
+        """
+        refusal 处理（_call_with_retry 常规路径与熔断期二级路径共用）。
+
+        stop_reason == refusal、未重试过且有 doc_context 时：截断文档（前 2 篇），
+        替换 system 中的文档部分，以 _refusal_retried=True 递归调用 _call_with_retry 一次。
+
+        Returns:
+            None：不需要/无法重试，调用方按 (response, None) 返回；
+            否则为递归重试的 _call_with_retry 结果。
+        """
+        if response.stop_reason != "refusal" or _refusal_retried or not doc_context:
+            return None
+        logger.warning(
+            f"{mode} 模式 refusal，尝试减少文档后重试, "
+            f"input_tokens={response.usage.input_tokens}"
+        )
+
+        # 截断文档（只保留前 2 篇）
+        truncated_context = self._truncate_doc_context(doc_context, max_docs=2)
+        if not truncated_context or truncated_context == doc_context:
+            logger.warning(f"{mode} 模式 refusal，但文档已经很少或无法截断")
+            return None
+
+        logger.info(f"{mode} 模式已截取前 2 篇文档，重新发送请求")
+        # 替换 system 中的文档部分
+        original_system = api_kwargs.get("system", "")
+        if original_system and doc_context in original_system:
+            api_kwargs["system"] = original_system.replace(doc_context, truncated_context)
+
+        # 递归调用，标记已重试（最多重试 1 次）
+        return self._call_with_retry(
+            mode=mode,
+            doc_context=truncated_context,
+            _refusal_retried=True,
+            **api_kwargs
+        )
 
     def _retry_model_used(self, use_secondary: bool) -> str:
         """重试后仍失败时最后实际调用的模型（用于日志/告警的 model 字段）。"""
@@ -1610,6 +1784,10 @@ class AnthropicProvider(AIProvider):
             )
 
         # 判断是否使用 Agentic 模式（当前消息触发词/附件，或引用链继承）
+        # 防回归：agentic 判断必须排在「引用链继承运维」之前。否则没有运维权限的用户
+        # 引用一条运维对话再带日志附件（不写 /运维）时，会被继承进运维模式，拿到 unauthorized，
+        # 日志排查直接失效。只有当前消息显式 /运维 可以排在 agentic 前面。
+        # 对应用例：tests/unit/test_route_log_attachment_agentic.py
         if self._should_use_agentic_mode(messages, session_id):
             logger.info("使用 Agentic 模式（工具调用）")
             return self._send_with_context_agentic(
@@ -1645,6 +1823,7 @@ class AnthropicProvider(AIProvider):
         max_rounds: int = 6,
         timeout_mode: str = "time",
         max_time: int = 300,
+        from_rag_fallback: bool = False,
     ) -> tuple[str, dict]:
         """
         Agentic 模式：支持工具调用的多轮对话
@@ -1656,6 +1835,8 @@ class AnthropicProvider(AIProvider):
             max_rounds: 最大工具调用轮数
             timeout_mode: 超时模式 "time" / "rounds"
             max_time: 总时间限制（秒），timeout_mode="time" 时生效
+            from_rag_fallback: 由 RAG 降级（_fallback_to_operations）调用。为 True 时无可用工具
+                不转回标准模式，返回 ("", {"no_tools": True})，防止 standard→降级→agentic 循环
 
         Returns:
             (reply_text, metadata) 元组
@@ -1703,7 +1884,13 @@ class AnthropicProvider(AIProvider):
         if doc_tools is not None:
             tools_schema.extend(DOC_TOOLS_SCHEMA)
         if not tools_schema:
-            # 正常走不到：_should_use_agentic_mode 在无 Git 工具时要求当前轮有可读日志。
+            # 防回归：RAG 降级进来时绝不能转回标准模式 —— 标准模式的质量评估会再次降级到这里，
+            # 形成 fallback → agentic → standard → fallback 的无限递归。返回 no_tools 标记，
+            # 由 _fallback_to_operations 返回原 RAG 回答。
+            if from_rag_fallback:
+                logger.warning("代码排查模式（RAG 降级）无可用工具，不转回标准模式")
+                return "", {"mode": "agentic", "no_tools": True}
+            # 常规入口正常走不到：_should_use_agentic_mode 在无 Git 工具时要求当前轮有可读日志。
             # 兜底是防判定与执行之间文件恰好被定时清理，tools=[] 的请求没有意义。
             logger.warning("Agentic 模式无可用工具（无 Git 工具、日志附件已不可读），改走标准模式")
             return self._send_with_context_standard(messages, doc_context, session_id)
@@ -3202,69 +3389,31 @@ class AnthropicProvider(AIProvider):
         doc_context: str = ""
     ) -> tuple[str, Dict[str, Any]]:
         """
-        RAG 模式降级到代码排查模式
+        RAG 模式降级到代码排查模式（_send_with_context_agentic，只读工具）
+
+        防回归（现场 fallback: denied）：降级只走 agentic 的只读工具（git / switch_repo /
+        log / doc），不涉及任何机器/SSH 运维工具，因此【不要】在这里加运维鉴权。
+        曾在此调用 ops_manager.is_authorized，不在运维白名单/授权群的用户直接拿到
+        fallback=denied，降级对普通用户全部失效。运维鉴权只在
+        _send_with_context_operations 里做（用户主动进入的运维模式）。
+
+        防循环：调用 agentic 时传 from_rag_fallback=True。agentic 无可用工具时不会再转回
+        _send_with_context_standard（那会再次质量评估→降级→无限递归），而是返回
+        no_tools 标记，这里改为返回 original_rag_answer。
 
         Args:
             messages: 消息列表
             user_message: 用户消息
             reason: 降级原因
-            original_rag_answer: 原始 RAG 回答（降级失败时返回）
+            original_rag_answer: 原始 RAG 回答（降级失败或无可用工具时返回）
+            doc_context: RAG 检索到的文档上下文（透传给代码排查模式）
 
         Returns:
             (回复文本, metadata)
         """
-        logger.info(f"RAG 模式降级到 Operations 模式，原因: {reason}")
+        logger.info(f"RAG 模式降级到代码排查模式，原因: {reason}")
 
         try:
-            # 从 messages 的 metadata 中提取平台和用户信息
-            operator_id = None
-            operator_name = None
-            source = "feishu"
-            chat_id = None
-
-            # 从最后一条 user 消息中提取 metadata
-            last_user_msg = next(
-                (msg for msg in reversed(messages) if msg.role == "user"), None
-            )
-            if last_user_msg and last_user_msg.metadata:
-                meta = last_user_msg.metadata
-                source = meta.get("source", "feishu")
-                operator_id = meta.get("operator_id") or meta.get("user_id")
-                operator_name = meta.get("operator_name") or meta.get("username")
-                chat_id = meta.get("chat_id")
-
-            # 检查是否有 Operations 权限（使用与 Agentic 模式一致的鉴权）
-            has_permission = False
-            if self.operations_tools and self.operations_tools.operations_manager:
-                from ai_assistant.core.operations_models import OperatorIdentity
-                ops_manager = self.operations_tools.operations_manager
-                operator = OperatorIdentity(
-                    user_id=operator_id or "unknown",
-                    username=operator_name or operator_id or "unknown",
-                    metadata={"channel": source},
-                )
-                # 任取一台机器做白名单/群组校验（授权是渠道级别，与具体机器无关）
-                any_machine = next(iter(ops_manager.machines.values()), None)
-                has_permission = ops_manager.is_authorized(
-                    operator, any_machine, chat_id=chat_id
-                )
-
-            if not has_permission:
-                logger.warning(
-                    f"用户 {operator_name or operator_id} 无 Operations 权限，无法自动切换 "
-                    f"(operator_id={operator_id}, chat_id={chat_id})"
-                )
-                # 降级失败，返回原始 RAG 回答（如果有）
-                if original_rag_answer:
-                    return (original_rag_answer, {"mode": "rag", "fallback": "denied", "reason": reason})
-                return (
-                    "抱歉，在知识库中未找到相关信息。如需代码排查，请联系管理员开通权限。",
-                    {"mode": "rag", "fallback": "denied", "reason": reason}
-                )
-
-            # 切换到 Operations 模式
-            logger.info(f"用户 {operator_name or operator_id} 有权限，切换到 Operations 模式")
-
             # 注入文档上下文（如果 RAG 检索到了文档，让 AI 可以基于文档回答）
             response_text, metadata = self._send_with_context_agentic(
                 messages=messages,
@@ -3272,8 +3421,19 @@ class AnthropicProvider(AIProvider):
                 session_id=None,
                 max_rounds=self.max_rounds,
                 timeout_mode=self.timeout_mode,
-                max_time=self.max_time
+                max_time=self.max_time,
+                from_rag_fallback=True,
             )
+
+            if metadata.get("no_tools"):
+                # 代码排查无可用工具：取消降级，返回原 RAG 回答（不能转回标准模式，见 docstring）
+                logger.warning(f"代码排查模式无可用工具，取消降级，返回原 RAG 回答 (reason={reason})")
+                if original_rag_answer:
+                    return (original_rag_answer, {"mode": "rag", "fallback": "no_tools", "reason": reason})
+                return (
+                    "抱歉，在知识库中未找到相关信息。",
+                    {"mode": "rag", "fallback": "no_tools", "reason": reason}
+                )
 
             # 在回复前添加说明
             prefix = "📋 知识库中未找到相关信息，已自动切换到代码排查模式：\n\n"
@@ -3284,7 +3444,7 @@ class AnthropicProvider(AIProvider):
             return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
 
         except Exception as e:
-            logger.error(f"降级到 Operations 模式失败: {e}", exc_info=True)
+            logger.error(f"降级到代码排查模式失败: {e}", exc_info=True)
             # 降级失败，返回原始 RAG 回答（如果有）
             if original_rag_answer:
                 return (original_rag_answer, {"mode": "rag", "fallback": "failed", "error": str(e)})
