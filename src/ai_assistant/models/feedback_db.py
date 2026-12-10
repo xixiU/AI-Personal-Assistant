@@ -31,12 +31,11 @@ class FeedbackDB(Base):
     record_id = Column(
         String(64),
         nullable=False,
-        index=True,
         comment="关联的 chat_history 记录主键"
     )
 
     # 时间戳
-    timestamp = Column(DateTime, nullable=False, index=True, comment="反馈时间")
+    timestamp = Column(DateTime, nullable=False, comment="反馈时间")
 
     # 会话信息
     session_id = Column(String(128), nullable=False, index=True, comment="会话 ID")
@@ -46,7 +45,6 @@ class FeedbackDB(Base):
     feedback_type = Column(
         Enum(FeedbackType),
         nullable=False,
-        index=True,
         comment="反馈类型（like / dislike）"
     )
     feedback_text = Column(Text, nullable=True, comment="用户填写的反馈内容（点踩时可选填）")

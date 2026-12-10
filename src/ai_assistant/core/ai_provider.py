@@ -1530,12 +1530,13 @@ class AIProvider(ABC):
         Returns:
             PromptSafetyResult（默认 fail-open，attack=False）
         """
-        return PromptSafetyResult(attack=False, attack_type="", reason="")
+        return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
 
     def _call_relevance_subcall(
         self,
         system_prompt: str,
         messages: List[Dict[str, Any]],
+        model: Optional[str] = None,
     ) -> str:
         """
         执行近期历史关联判定子调用，返回 AI 输出文本。
@@ -1546,6 +1547,7 @@ class AIProvider(ABC):
         Args:
             system_prompt: system prompt
             messages: 消息列表
+            model: 子调用使用的模型名（可选，缺省由子类决定）
 
         Returns:
             AI 输出文本（可能包含代码块，调用方需用 extract_first_json_object 剥离）
