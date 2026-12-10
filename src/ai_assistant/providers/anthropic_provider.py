@@ -1513,6 +1513,7 @@ class AnthropicProvider(AIProvider):
             (reply_text, metadata) 元组
             metadata 包含 tool_rounds（实际工具调用轮数）
         """
+        from ai_assistant.tools.doc_tools import DOC_TOOLS_SCHEMA, DocTools
         from ai_assistant.tools.git_tools import GIT_TOOLS_SCHEMA
         from ai_assistant.tools.log_tools import (
             LOG_TOOL_NAMES, LOG_TOOLS_SCHEMA, LogTools, collect_log_paths,
@@ -1524,6 +1525,12 @@ class AnthropicProvider(AIProvider):
         log_tools = LogTools(collect_log_paths(messages))
         if not log_tools.has_roots:
             log_tools = None
+
+        # 文档工具（从 feishu_docs 缓存读取）
+        doc_tools = None
+        if self.doc_manager and hasattr(self.doc_manager, '_cache_dir'):
+            doc_tools = DocTools(str(self.doc_manager._cache_dir))
+
         has_git = bool(self.git_tools_enabled and self.git_tools)
 
         # 构建工具列表（多仓库时追加 switch_repo 工具）
@@ -1545,6 +1552,8 @@ class AnthropicProvider(AIProvider):
             })
         if log_tools is not None:
             tools_schema.extend(LOG_TOOLS_SCHEMA)
+        if doc_tools is not None:
+            tools_schema.extend(DOC_TOOLS_SCHEMA)
         if not tools_schema:
             # 正常走不到：_should_use_agentic_mode 在无 Git 工具时要求当前轮有可读日志。
             # 兜底是防判定与执行之间文件恰好被定时清理，tools=[] 的请求没有意义。
@@ -1622,7 +1631,7 @@ class AnthropicProvider(AIProvider):
             "- 回复写给交付、运维看，按以下结构：",
             "  · 结论：一两句话，说清是配置/版本/数据/环境/用法哪一类问题",
             "  · 原因：用业务和运维的语言说明（哪个配置项、哪张表缺了什么数据、哪个服务），",
-            "    并用 3~8 行伪代码展示程序按什么条件取数据，让交付、运维看懂判断逻辑，不讲执行过程",
+            "    必要时用 3~8 行伪代码展示程序按什么条件取数据，让交付、运维看懂判断逻辑，不讲执行过程",
             "  · 查询 SQL：根据读过的配置和代码给出查询 SQL，写成\"请在现场执行以下 SQL 并反馈结果\"",
             "  · 处理步骤：改哪个配置、执行哪个脚本、重启哪个服务、怎么验证已恢复",
             "- 代码篇幅：最多贴几行伪代码、关键配置或 SQL；不要大段贴 Java 代码或代码补丁，"
@@ -1713,8 +1722,12 @@ class AnthropicProvider(AIProvider):
             system_parts.append(
                 "【本轮工具范围（优先于上文）】本轮没有接入代码仓库，上文关于 search_code、"
                 "find_files、read_file、list_dir、run_git_command、switch_repo 等代码工具的"
-                "说明都不适用，不要调用它们。不要声称看过源码，也不要给出代码文件和行号；"
-                "结论基于日志和文档，并在回复中注明未核对代码。"
+                "说明都不适用，不要调用它们。不要声称看过源码，也不要给出代码文件和行号。\n"
+                "\n"
+                "【回答依据】你的回答应该基于以下内容，按优先级排序：\n"
+                "1. **知识库文档**：下方会列出检索到的相关文档，请直接引用文档内容回答\n"
+                "2. **日志内容**：用户上传的日志文件，用日志工具读取\n"
+                "3. **你的专业知识**：如果文档和日志都无法解决问题，基于你的理解给出建议"
             )
 
         # 注入日志工具策略（仅当本轮带可读日志附件）
@@ -1735,6 +1748,19 @@ class AnthropicProvider(AIProvider):
                 "- 回答时说明依据的是哪个文件的哪几行"
             )
 
+        # 注入文档工具策略（仅当有文档缓存）
+        if doc_tools is not None:
+            system_parts.append("")
+            system_parts.append(
+                "【文档工具】你可以用以下工具读取知识库中的文档：\n"
+                "- read_document：按路径读取文档内容（如 'read_document(path=\"4.dt部署常见问题\")'）\n"
+                "- list_documents：列出所有已缓存的文档（不确定文档名称时先调用）\n"
+                "使用场景：\n"
+                "- 用户问「XX文档在哪」、「XX怎么操作」时，先用 read_document 读取对应文档\n"
+                "- 下面【检索到的相关文档】中的内容可能不完整或不精确，可以用 read_document 读取完整内容\n"
+                "- 文档路径格式：'4.dt部署常见问题' 或 '一张网部署文档/4.dt部署常见问题'"
+            )
+
         # 注入版本号→分支映射提示（只在有代码仓库时有意义）
         if has_git and self.branch_hint:
             system_parts.append("")
@@ -1744,7 +1770,12 @@ class AnthropicProvider(AIProvider):
         # 注入飞书文档（如果有）
         if doc_context:
             system_parts.append("")
+            system_parts.append("=" * 60)
+            system_parts.append("【检索到的相关文档】")
+            system_parts.append("以下是知识库中与你的问题相关的文档，请仔细阅读并直接引用其中的内容回答：")
+            system_parts.append("")
             system_parts.append(doc_context)
+            system_parts.append("=" * 60)
 
         # 注入负反馈提示
         feedback_prompt = self._build_feedback_prompt(session_id)
@@ -1898,7 +1929,8 @@ class AnthropicProvider(AIProvider):
                 tool_results = []
 
                 # 纯读工具可安全并行（无共享状态）；switch_repo 会改变当前仓库，必须串行
-                PARALLEL_SAFE = {"search_code", "find_files", "read_file", "list_dir"} | LOG_TOOL_NAMES
+                from ai_assistant.tools.doc_tools import DOC_TOOL_NAMES
+                PARALLEL_SAFE = {"search_code", "find_files", "read_file", "list_dir"} | LOG_TOOL_NAMES | DOC_TOOL_NAMES
                 all_readonly = all(tool_use.name in PARALLEL_SAFE for tool_use in tool_uses)
                 can_parallel = all_readonly and len(tool_uses) >= 2
 
@@ -1913,7 +1945,7 @@ class AnthropicProvider(AIProvider):
                         for tool_use in tool_uses:
                             tool_start = time.time()
                             future = executor.submit(
-                                self._execute_tool, tool_use.name, tool_use.input, log_tools=log_tools
+                                self._execute_tool, tool_use.name, tool_use.input, log_tools=log_tools, doc_tools=doc_tools
                             )
                             futures[future] = tool_use
                             start_times[future] = tool_start
@@ -1978,7 +2010,7 @@ class AnthropicProvider(AIProvider):
 
                         try:
                             tool_start = time.time()
-                            result = self._execute_tool(tool_name, tool_input, log_tools=log_tools)
+                            result = self._execute_tool(tool_name, tool_input, log_tools=log_tools, doc_tools=doc_tools)
                             tool_elapsed = int((time.time() - tool_start) * 1000)
                             result_str = json.dumps(result, ensure_ascii=False)
 
@@ -2135,7 +2167,7 @@ class AnthropicProvider(AIProvider):
         timeout_msg = "⚠️ 排查过程较复杂，已达到总时间限制。以上是目前的分析结果，如需继续请提供更多信息。" if timeout_mode == "time" else "⚠️ 排查过程较复杂，已达到最大分析轮数。以上是目前的分析结果，如需继续请提供更多信息。"
         return timeout_msg, {"mode": "agentic", "tool_rounds": round_num, "timeout": True}
 
-    def _execute_tool(self, tool_name: str, tool_input: Dict[str, Any], log_tools=None) -> Any:
+    def _execute_tool(self, tool_name: str, tool_input: Dict[str, Any], log_tools=None, doc_tools=None) -> Any:
         """
         执行工具调用，带智能批量优化
 
@@ -2144,6 +2176,8 @@ class AnthropicProvider(AIProvider):
             tool_input: 工具参数
             log_tools: 本次调用的 LogTools 实例（白名单 = 本次 messages 的日志附件），
                 由 _send_with_context_agentic 按调用构造后传入；None 表示本轮无日志附件
+            doc_tools: 本次调用的 DocTools 实例（从 feishu_docs 缓存读取），
+                由 _send_with_context_agentic 按调用构造后传入；None 表示无文档缓存
 
         Returns:
             工具执行结果（可能包含批量扩展的结果）
@@ -2155,6 +2189,13 @@ class AnthropicProvider(AIProvider):
             if log_tools is None:
                 return {"error": "本轮没有可读的日志附件"}
             return log_tools.execute(tool_name, tool_input)
+
+        # 文档工具
+        from ai_assistant.tools.doc_tools import DOC_TOOL_NAMES
+        if tool_name in DOC_TOOL_NAMES:
+            if doc_tools is None:
+                return {"error": "文档缓存未就绪"}
+            return doc_tools.execute(tool_name, tool_input)
 
         if not self.git_tools:
             return {"error": "Git 工具未初始化"}
@@ -2401,9 +2442,6 @@ class AnthropicProvider(AIProvider):
             "- 查询完成后给出清晰的结果摘要（状态、资源使用、版本信息等）",
             "- 如果工具调用失败，解释可能的原因（机器不存在、连接失败等）",
         ])
-
-        # Operations 模式不使用文档检索（运维操作以实际查询结果为准）
-        # doc_context 参数被忽略
 
         system_prompt = "\n".join(system_parts)
 
@@ -2946,7 +2984,8 @@ class AnthropicProvider(AIProvider):
 
 判断标准：
 - 如果回答明确表示"文档中没有相关信息"、"无法定位"、"暂无解决方案"、"没有权限"、"没有工具"等，则判定为无效
-- 如果回答提供了具体的解决方案、原因分析、或有价值的信息，则判定为有效
+- 如果回答提供了具体的解决方案、原因分析、或有价值的信息（包括引用文档内容），则判定为有效
+- 如果回答引用了文档（如"根据XX文档，配置项A可以设置为..."），即使未完全解答，也视为有效
 - 如果回答建议"查看代码"、"需要排查代码"、"建议代码审查"，则判定为无效
 
 输出格式：纯 JSON 对象，不要任何前导或尾随文字。"""
@@ -3069,10 +3108,10 @@ class AnthropicProvider(AIProvider):
             # 切换到 Operations 模式
             logger.info(f"用户 {operator_name or operator_id} 有权限，切换到 Operations 模式")
 
-            # 注入空文档上下文（代码排查模式不需要文档）
+            # 注入文档上下文（如果 RAG 检索到了文档，让 AI 可以基于文档回答）
             response_text, metadata = self._send_with_context_agentic(
                 messages=messages,
-                doc_context="",
+                doc_context=doc_context,
                 session_id=None,
                 max_rounds=self.max_rounds,
                 timeout_mode=self.timeout_mode,
@@ -3081,6 +3120,9 @@ class AnthropicProvider(AIProvider):
 
             # 在回复前添加说明
             prefix = "📋 知识库中未找到相关信息，已自动切换到代码排查模式：\n\n"
+            # 如果有文档，说明是基于文档的排查结果
+            if doc_context:
+                prefix = "📋 基于知识库文档的分析结果：\n\n"
 
             return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
 
