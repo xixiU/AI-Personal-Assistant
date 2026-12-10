@@ -2,32 +2,44 @@
 
 ## 背景
 
-以前主模型 `APITimeoutError` 后会立即回退到二级模型（DeepSeek）。偶发超时也会让请求转到二级模型，而二级模型在请求带图片块时可能直接报 BadRequest（根因尚待现场日志确认）。
+以前主模型失败后会在主模型上重试，或先重试再回退二级模型。现在改为：主模型失败后直接切到二级模型，重试一律走二级模型。
 
 ## 行为（`AnthropicProvider._call_with_retry_core`）
 
-| 错误类型 | 配了二级模型 | 没配二级模型 |
-|---|---|---|
-| APITimeoutError | 主模型重试 `timeout_retries` 次，仍超时才回退二级 1 次 | 主模型重试 `timeout_retries` 次，每次间隔 2s |
-| APIConnectionError / 5xx | 直接回退二级 1 次（不变） | 2s 后主模型重试 1 次（不变） |
-| 其他（auth/quota/400 等） | 不重试，直接抛出 | 不重试，直接抛出 |
+**核心规则（主模型失败后不再原地重试，重试一律走二级模型）：**
 
-- 二级模型也失败时，以主模型的原错误结束，不级联。
-- 熔断计数：每条请求只在放弃主模型时记 1 次失败，不随重试次数累加。
-- 熔断期直接走二级模型；二级失败后回到常规路径。
+1. **主模型遇到 timeout（APITimeoutError）**：直接切到二级模型，在二级模型上最多重试 `timeout_retries` 次（默认 2）
+2. **主模型遇到其他任何错误（403、429、5xx、连接失败、400 等）**：直接切到二级模型，重试 1 次
+
+**没配二级模型，或二级模型和主模型相同时：**
+- timeout：在主模型上重试 `timeout_retries` 次
+- 其他错误：在主模型上重试 1 次
+
+| 场景 | 配了二级模型 | 没配二级模型 |
+|---|---|---|
+| APITimeoutError | 主模型 1 次 → 二级模型最多 `timeout_retries` 次 | 主模型最多 `1 + timeout_retries` 次，每次间隔 2s |
+| 403/429/5xx/连接失败 | 主模型 1 次 → 二级模型 1 次 | 主模型最多 2 次，间隔 2s |
+| 400/auth/quota 等 | 主模型 1 次 → 二级模型 1 次（如果 400 相关） | 主模型 1 次，不重试 |
+
+**其他规则：**
+- 二级模型也失败时，以主模型的原错误结束，不级联
+- 熔断计数：每条请求只在放弃主模型时记 1 次失败，不随重试次数累加
+- 熔断期直接走二级模型；二级失败后回到常规路径
+- 图片被拒（400 且错误信息含图片关键字）：先把图片换成说明文字再重试，这条在上面规则之前执行
+- 告警只在二级模型也失败后才发，主模型第一次失败不告警
 
 ## 配置
 
 ```yaml
 ai:
-  timeout: 90
-  timeout_retries: 2   # 默认 2；0 等价旧行为（超时立即回退）
+  timeout: 30  # 单次请求超时（秒）
+  timeout_retries: 2   # timeout 后在二级模型上的重试次数，默认 2
 ```
 
-- 不配这个键时默认为 2，现场旧的 `config.yaml` 不用改。
-- 值不合法或为负数时回落到 2 / 0。
-- 最坏延迟：`(1 + timeout_retries) × timeout` 后才回退二级（默认 270s），嫌慢可以调低。
-- 现场配置 `timeout: 30`、`timeout_retries: 2`：主模型最多调 3 次，最坏 3×30=90 秒后才切到二级模型。
+- 不配这个键时默认为 2，现场旧的 `config.yaml` 不用改
+- 值不合法或为负数时回落到 2
+- **现场 timeout=30 时最坏延迟**：30 (主模型) + 2×30 (二级重试) = **90 秒**
+- 旧配置 `timeout: 90, timeout_retries: 2` 时最坏：90 + 2×90 = 270 秒
 
 ## 涉及文件
 
@@ -38,11 +50,15 @@ ai:
 
 ## 防回归（复现步骤）
 
-1. **超时过早回退**：主模型返回 `APITimeoutError`，配置了二级模型 → 主模型应调用 3 次，然后二级 1 次（`test_main_answer_primary_fails_falls_back_to_secondary`）。
-2. **重试成功不应回退**：主模型前 2 次超时、第 3 次成功 → 二级调用 0 次，熔断计数为 0（`test_main_answer_timeout_retry_succeeds_on_primary_without_secondary`）。
-3. **兼容旧行为**：`timeout_retries=0` → 主模型 1 次后立即回退（`test_main_answer_timeout_retries_zero_falls_back_immediately`）。
-4. **熔断按请求计数**：阈值 2，2 条全超时的请求 → 主模型共调 6 次，熔断打开；第 3 条请求不再调主模型（`test_circuit_opens_after_consecutive_primary_failures`）。
-5. **不会死循环**：超时次数由 `timeout_retries` 限制；连接错误和 5xx 由 `generic_retried`/`on_secondary` 限制，最多再试 1 次。
+测试文件：`tests/unit/test_model_mutual_fallback.py`
+
+1. **主模型 403，二级模型 1 次成功**（`test_main_answer_primary_fails_falls_back_to_secondary`）：主模型调 1 次，二级模型调 1 次。
+2. **主模型 403，二级模型也失败**（`test_main_answer_primary_403_secondary_also_fails`）：主模型调 1 次，二级模型调 1 次，metadata 里有 `primary_error` 和 `secondary_error`。
+3. **主模型 timeout，二级模型第 1 次 timeout、第 2 次成功**（`test_main_answer_timeout_primary_then_secondary_succeeds`）：主模型调 1 次，二级模型调 2 次。
+4. **主模型 timeout，二级模型 2 次都 timeout**（`test_main_answer_timeout_all_retries_fail`）：主模型调 1 次，二级模型调 2 次，返回 timeout 错误。
+5. **没配二级模型时**（`test_main_answer_no_secondary_timeout_retries_on_primary`）：timeout 在主模型上重试 2 次（共 3 次调用），403 重试 1 次（共 2 次调用）。
+6. **主模型第一次失败时不发告警**（`test_main_answer_primary_first_failure_no_alert`）：主模型失败、二级成功时，metadata 中没有 error。
+7. **子调用回退**（`test_subcall_secondary_fails_falls_back_to_primary`）：二级模型超时 → 用主模型重试一次成功。
 
 ## 回退请求清理（`sanitize_for_secondary`）
 
@@ -53,8 +69,6 @@ ai:
 - 清理后 content 为空 → 补占位文本，避免空 content 400
 - 不修改入参（深拷贝）；常规回退还会过 `audit_api_messages` 自检，不通过就不发二级，抛回主模型原错误
 - 日志字段 `sanitized_image` / `sanitized_thinking` 记录清理数量
-
-6. **回退原样转发图片**：回退请求里不能有 `image`/`thinking` 块，入参不能被改（`tests/unit/test_sanitize_for_secondary.py`）。
 
 ## 工具日志 status 判定
 
@@ -85,10 +99,14 @@ ai:
 - `call_id`：`_call_with_retry` 每次调 LLM 时生成 8 位 id（`anthropic_provider.py` 1080–1084）。内部重试、二级回退共用同一个 call_id，开始和结束日志各打 1 条。这个值会一直保留，直到下一次 LLM 调用覆盖它，所以之后执行的工具日志能拿到它。
 - `tool_use_id`：工具开始和结束日志里都有，用的是短 id。
 
+**二级模型日志**：每次调用二级模型都会打日志，包含 call_id、错误类型、elapsed_ms。最终失败时 metadata 里 `primary_error` 和 `secondary_error` 分开记。
+
 日志格式：
 
 ```
 {mode} 模式 LLM 调用开始: call_id=C, model=..., messages=N, tools=N
+{mode} 模式主模型失败，回退二级模型重试 1 次: request_id=R, fallback_from=主模型, fallback_to=二级模型, error=错误类型
+{mode} 模式二级模型回退成功: request_id=R, fallback_from=主模型, fallback_to=二级模型, elapsed_ms=M
 {mode} 模式 LLM 调用结束: call_id=C, outcome=ok|error|exception, ...
 工具调用开始: request_id=R, call_id=C, tool=NAME, tool_use_id=ID
 工具调用结束: request_id=R, call_id=C, tool=NAME, tool_use_id=ID, status=ok|error|timeout, result_chars=N, elapsed_ms=M[, error=Type]
@@ -113,7 +131,7 @@ grep "tool_use_id=<ID>" logs/*.log
 grep "工具调用结束" logs/*.log | grep -E "status=(error|timeout)"
 ```
 
-超时到回退的耗时：现场 `timeout=30`、`timeout_retries=2`，同一个 call_id 下最多有 3 次主模型超时，最坏 3×30=90 秒才切到二级模型。这期间 LLM 开始和结束日志仍各只有 1 条，结束日志里的耗时约为 90 秒。
+超时到回退的耗时：现场 `timeout=30`、`timeout_retries=2`，同一个 call_id 下主模型 1 次超时（30秒）+ 二级模型最多 2 次超时（2×30=60秒），最坏 90 秒。这期间 LLM 开始和结束日志仍各只有 1 条，结束日志里的耗时约为 90 秒。
 
 ## 防回归（日志关联）
 
@@ -123,6 +141,30 @@ grep "工具调用结束" logs/*.log | grep -E "status=(error|timeout)"
 10. **新测试文件必须能单独跑通**：anthropic 打桩用 `sys.modules.setdefault`，不要依赖其他测试文件先导入；每个新文件要单独跑 2 次，再跑全量。
 11. **`audit_api_messages` 对 tool_use 和 tool_result 两边都要查重**：同一条 assistant 消息里 tool_use id 重复，上游同样会返回 400（`test_audit_reports_duplicate_tool_use_id`、`test_audit_reports_duplicate_tool_result`）。改这段时，用 `# 配对检查：…` 那行注释定位，因为同样的 `use_ids = ...` 在文件里出现了 2 次。
 12. **status 不看 error 键**：`{"error": "业务字段"}` 必须判为 ok（`test_tool_status`）。
+
+## Bug 总结
+
+### 现象
+主模型偶发超时后会立即回退到二级模型（DeepSeek），二级模型在请求带图片块时可能直接报 BadRequest。
+
+### 根因
+1. 旧实现：主模型 `APITimeoutError` 后立即回退二级模型，没有在主模型上重试
+2. 偶发的网络抖动导致主模型超时，本来重试就能成功，却切到了不支持图片的二级模型
+3. 主模型失败后会在主模型上重试或先重试再回退，增加了延迟和复杂度
+
+### 复现步骤
+1. 配置主模型（如 Claude）和二级模型（如 DeepSeek）
+2. 发送带图片的请求
+3. 模拟主模型超时（如网络抖动）
+4. 观察是否切到二级模型并失败
+
+### 防回归注意点
+1. **主模型失败后直接切二级**：主模型任何错误都不再在主模型上重试，直接切到二级模型
+2. **二级模型日志必须完整**：每次调用都要打 call_id、错误类型、elapsed_ms，失败时 metadata 里分开记 primary_error 和 secondary_error
+3. **告警只在二级也失败后才发**：主模型第一次失败不告警，避免误报
+4. **timeout_retries 含义改变**：从"主模型上的重试次数"改为"二级模型上的重试次数"
+5. **没配二级模型的兼容**：timeout 在主模型上重试 timeout_retries 次，其他错误重试 1 次
+6. **图片降级优先执行**：图片被拒时先换成占位文本再重试，这条在主回退规则之前执行
 
 ## 遗留
 

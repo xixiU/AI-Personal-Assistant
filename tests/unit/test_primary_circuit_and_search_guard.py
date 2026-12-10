@@ -95,15 +95,18 @@ def test_circuit_opens_after_consecutive_primary_failures(real_exc):
     for _ in range(2):
         resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=_msgs())
         assert err is None
-    # 每条请求：首次 + timeout_retries(默认 2) 次 = 3 次主模型调用；
-    # 熔断按请求计数（2 条请求即打开），不随重试次数累加
-    assert p.client.messages.create.call_count == 2 * (1 + p.timeout_retries)
+    # 新逻辑：timeout 直接切二级模型，主模型只调 1 次（不重试）
+    # 2 个请求，主模型各调 1 次 = 2 次
+    assert p.client.messages.create.call_count == 2
+    # 二级模型各调 1 次 = 2 次
+    assert sec_create.call_count == 2
     assert p._primary_circuit_open()
 
     resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=_msgs())
     assert err is None
     # 熔断期主模型不再被调用，直接走二级模型
-    assert p.client.messages.create.call_count == 2 * (1 + p.timeout_retries)
+    assert p.client.messages.create.call_count == 2
+    assert sec_create.call_count == 3
     assert sec_create.call_args.kwargs["model"] == "secondary-model"
     assert p.model == "primary-model"
 

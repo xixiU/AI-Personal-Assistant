@@ -1114,7 +1114,7 @@ class AnthropicProvider(AIProvider):
                 f"elapsed_ms={int((time.time() - started) * 1000)}"
             )
 
-    def _call_with_retry_guarded(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
+    def _call_with_retry_guarded(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, _image_retried: bool = False, **api_kwargs):
         """
         图片降级层（由 _call_with_retry 调用，agentic / standard / operations 三条路径共用）
 
@@ -1127,11 +1127,12 @@ class AnthropicProvider(AIProvider):
         2. 新增的主回答调用必须走这里，不要直接调 client.messages.create，
            否则该路径的图片 400 会直接失败；
         3. 只重试一次：替换后再失败的错误直接抛出，不再循环。
+        4. 图片被拒后重试时传 _image_retried=True，阻止 core 里遇到 400 时切二级模型。
 
         参数与返回值同 _call_with_retry_core。
         """
         try:
-            return self._call_with_retry_core(mode, doc_context, _refusal_retried, **api_kwargs)
+            return self._call_with_retry_core(mode, doc_context, _refusal_retried, _image_retried, **api_kwargs)
         except anthropic.APIStatusError as e:
             if not is_image_rejection_error(e):
                 raise
@@ -1142,25 +1143,27 @@ class AnthropicProvider(AIProvider):
                 f"{mode} 模式模型拒绝图片输入，已将 {replaced} 张图片替换为占位文本后重试 1 次: "
                 f"status={getattr(e, 'status_code', '?')}"
             )
-            return self._call_with_retry_core(mode, doc_context, _refusal_retried, **api_kwargs)
+            return self._call_with_retry_core(mode, doc_context, _refusal_retried, _image_retried=True, **api_kwargs)
 
-    def _call_with_retry_core(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
+    def _call_with_retry_core(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, _image_retried: bool = False, **api_kwargs):
         """
         带通用错误重试的 API 调用包装器（由 _call_with_retry 统一调用，外层负责图片降级）
 
-        针对临时性错误（timeout、connection、5xx）重试 1 次：
-          - 配了二级模型：改用二级模型重试 1 次（主/二级互为回退）；
-          - 没配二级模型：间隔 2 秒后用主模型重试 1 次（原行为）。
-        二级模型这次若也失败（含 400），以主模型原错误结束，不级联。
-        SDK 自动重试已在 client 上关闭（max_retries=0），每条请求最多只多 1 次调用。
+        重试规则（主模型失败后不再原地重试，重试一律走二级模型）：
+          1. timeout（APITimeoutError）：直接切到二级模型，在二级模型上最多重试 timeout_retries 次（默认 2）
+          2. 其他错误（403、429、5xx、连接失败、400 等）：直接切到二级模型，调用 1 次（不重试）
+          3. 没配二级模型，或二级模型和主模型相同：timeout 在主模型上重试 timeout_retries 次，
+             其他错误在主模型上重试 1 次
+          4. _image_retried=True 时（图片被拒后重试），400 不切二级模型，直接抛出
+
         针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次（见 _retry_on_refusal，
         熔断期直接走二级模型时同样适用）。
-        不重试的错误：auth、quota、rate_limit、400 等。
 
         Args:
             mode: 模式标识（用于日志）
             doc_context: 文档上下文（可选），用于 refusal 重试时截断文档
             _refusal_retried: 内部标记，是否已经重试过 refusal（避免无限递归）
+            _image_retried: 内部标记，图片被拒后重试时为 True，阻止 400 切二级模型
             **api_kwargs: 传递给 self.client.messages.create 的参数
 
         Returns:
@@ -1195,11 +1198,10 @@ class AnthropicProvider(AIProvider):
                     sec_response, mode, doc_context, _refusal_retried, api_kwargs)
                 return retried if retried is not None else (sec_response, None)
 
-        # 防回归：超时先在主模型重试 self.timeout_retries 次，全部超时才回退二级；
-        # 连接错误/5xx 维持原策略（有二级直接回退，无二级 2 秒后主模型重试 1 次）。
+        # 主模型失败后直接切到二级模型，重试一律走二级模型。
+        # timeout 在二级模型上最多重试 timeout_retries 次，其他错误重试 1 次。
         # 熔断计数每条请求只在放弃主模型时记 1 次，不随重试次数累加。
-        timeout_count = 0
-        generic_retried = False
+        secondary_retry_count = 0
         on_secondary = False
         while True:
             try:
@@ -1220,19 +1222,32 @@ class AnthropicProvider(AIProvider):
                 return response, None
 
             except anthropic.APITimeoutError as e:
+                last_error = e
                 if not on_secondary:
-                    last_error = e
-                    if timeout_count < self.timeout_retries:
-                        timeout_count += 1
-                        logger.warning(
-                            f"{mode} 模式 API 请求超时，主模型重试 {timeout_count}/{self.timeout_retries}")
-                        if not use_secondary:
-                            time.sleep(2)
-                        continue
+                    # 主模型超时，直接切到二级模型（不在主模型上重试）
                     self._record_primary_failure()
                     if use_secondary:
+                        logger.warning(f"{mode} 模式主模型超时，切换到二级模型")
                         on_secondary = True
+                        secondary_retry_count = 1  # 第 1 次调用算作第 1 次，timeout_retries 配 2 就最多调 2 次
                         continue
+                    else:
+                        # 没配二级模型，在主模型上重试
+                        if secondary_retry_count < self.timeout_retries:
+                            secondary_retry_count += 1
+                            logger.warning(
+                                f"{mode} 模式 API 请求超时，主模型重试 {secondary_retry_count}/{self.timeout_retries}")
+                            time.sleep(2)
+                            continue
+                else:
+                    # 二级模型超时，在二级模型上重试
+                    if secondary_retry_count < self.timeout_retries:
+                        secondary_retry_count += 1
+                        logger.warning(
+                            f"{mode} 模式二级模型超时，重试 {secondary_retry_count}/{self.timeout_retries}")
+                        continue
+
+                # 超时重试次数用尽
                 logger.error(f"{mode} 模式 API 请求超时（重试后仍失败）")
                 return None, (
                     "⏱️ AI 服务响应超时，请稍后重试",
@@ -1244,16 +1259,29 @@ class AnthropicProvider(AIProvider):
                 )
 
             except anthropic.APIConnectionError as e:
-                if not on_secondary and not generic_retried:
-                    last_error = e
+                last_error = e
+                if not on_secondary:
+                    # 主模型连接失败，直接切到二级模型
                     self._record_primary_failure()
                     if use_secondary:
+                        logger.warning(f"{mode} 模式主模型连接失败，切换到二级模型: {self._err_brief(e)}")
                         on_secondary = True
+                        secondary_retry_count = 1  # 非 timeout 错误切到二级，只调 1 次，不重试
+                        continue
                     else:
-                        generic_retried = True
-                        logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {self._err_brief(e)}")
-                        time.sleep(2)
-                    continue
+                        # 没配二级模型，在主模型上重试 1 次
+                        if secondary_retry_count < 1:
+                            secondary_retry_count += 1
+                            logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {self._err_brief(e)}")
+                            time.sleep(2)
+                            continue
+                else:
+                    # 二级模型连接失败，重试 1 次
+                    if secondary_retry_count < 1:
+                        secondary_retry_count += 1
+                        logger.warning(f"{mode} 模式二级模型连接失败，重试: {self._err_brief(e)}")
+                        continue
+
                 logger.error(f"{mode} 模式 API 连接失败（重试后仍失败）: {self._err_brief(e)}")
                 return None, (
                     "🔌 AI 服务连接失败，请检查网络或稍后重试",
@@ -1265,23 +1293,35 @@ class AnthropicProvider(AIProvider):
                 )
 
             except anthropic.APIStatusError as e:
-                # 5xx 错误可重试
-                if e.status_code >= 500 and not on_secondary and not generic_retried:
-                    last_error = e
+                last_error = e
+                # 400 或其他错误（403、429、5xx）：主模型失败后切到二级模型调用 1 次（不重试）
+                # 但图片被拒后重试（_image_retried=True）时，直接抛出，不切二级也不重试
+                if not on_secondary:
                     self._record_primary_failure()
-                    if use_secondary:
+                    # _image_retried=True 时，直接抛出，不切二级也不重试
+                    if _image_retried:
+                        pass  # 退出到下面的 raise
+                    elif use_secondary:
+                        logger.warning(f"{mode} 模式主模型错误 {e.status_code}，切换到二级模型")
                         on_secondary = True
+                        secondary_retry_count = 1  # 非 timeout 错误切到二级，只调 1 次，不重试
+                        continue
                     else:
-                        generic_retried = True
-                        logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
-                        time.sleep(2)
-                    continue
+                        # 没配二级模型，只有 5xx 在主模型上重试 1 次
+                        if e.status_code >= 500 and secondary_retry_count < 1:
+                            secondary_retry_count += 1
+                            logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
+                            time.sleep(2)
+                            continue
+                else:
+                    # 二级模型错误，不重试，直接退出循环让下面抛异常
+                    pass
 
-                # 5xx 重试后仍失败，或其他状态码错误（不重试）
+                # 重试后仍失败，或不重试的错误（400、auth、quota、rate_limit）
                 if e.status_code >= 500:
                     logger.error(f"{mode} 模式 API 服务端错误 {e.status_code}（重试后仍失败）")
 
-                # 其他错误不重试，直接向上抛出让调用方处理
+                # 直接向上抛出让调用方处理
                 raise
 
     def _retry_on_refusal(self, response, mode: str, doc_context: Optional[str],
