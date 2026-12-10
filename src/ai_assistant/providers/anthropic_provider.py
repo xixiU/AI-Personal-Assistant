@@ -3035,7 +3035,8 @@ class AnthropicProvider(AIProvider):
         messages: List[Message],
         user_message: str,
         reason: str = "no_relevant_docs",
-        original_rag_answer: str = ""
+        original_rag_answer: str = "",
+        doc_context: str = ""
     ) -> tuple[str, Dict[str, Any]]:
         """
         RAG 模式降级到代码排查模式
@@ -3160,7 +3161,8 @@ class AnthropicProvider(AIProvider):
                     messages=messages,
                     user_message=user_message,
                     reason="no_docs_retrieved",
-                    original_rag_answer=""
+                    original_rag_answer="",
+                    doc_context=doc_context
                 )
 
         # 在 try 之外初始化：except 分支要拿它打请求体骨架，
@@ -3233,7 +3235,8 @@ class AnthropicProvider(AIProvider):
                     messages=messages,
                     user_message=user_message[:200],
                     reason="refusal_after_retry",
-                    original_rag_answer=""
+                    original_rag_answer="",
+                    doc_context=doc_context
                 )
 
                 # 如果降级成功（metadata 中没有 error），直接返回
@@ -3294,7 +3297,8 @@ class AnthropicProvider(AIProvider):
                     messages=messages,
                     user_message=user_message,
                     reason="answer_quality_insufficient",
-                    original_rag_answer=reply
+                    original_rag_answer=reply,
+                    doc_context=doc_context
                 )
 
             metadata = {
