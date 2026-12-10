@@ -68,7 +68,7 @@ class FeishuDocManager:
         self._indexing_in_progress = False  # 是否有线程正在索引
         self._doc_base_url = doc_base_url.rstrip('/') if doc_base_url else ""
         self._alert_webhook = alert_webhook
-        self._sync_interval = 3600  # 定时同步间隔（秒），默认 60 分钟
+        self._sync_interval = 7200  # 定时同步间隔（秒），默认 120 分钟
         self._sync_thread = None
         self._stop_event = threading.Event()
         self._ai_provider = None  # AI provider 用于标题过滤，在初始化后设置
