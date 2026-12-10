@@ -51,7 +51,11 @@ class Config:
     ai_primary_base_url: str = "http://localhost:8000"
     ai_primary_api_key: str = ""
     ai_primary_model: str = "gpt-4-vision-preview"
-    ai_timeout: int = 30
+    # 与 config.example.yaml / README 保持一致；现场 config.yaml 未写 ai.timeout 时以此为实际生效值
+    ai_timeout: int = 90
+    # 主回答 APITimeoutError 时主模型的重试次数；重试仍超时才回退二级模型。
+    # 只作用于超时，连接错误/5xx 维持原策略（重试 1 次或回退）。
+    ai_timeout_retries: int = 2
     # 二级模型配置（可选，用于简单判定和文档查找）
     ai_secondary_provider: str = ""
     ai_secondary_base_url: str = ""
@@ -249,6 +253,11 @@ class Config:
                 )
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
+            _tr = data["ai"].get("timeout_retries", config.ai_timeout_retries)
+            try:
+                config.ai_timeout_retries = max(0, int(_tr))
+            except (TypeError, ValueError):
+                config.ai_timeout_retries = 2
 
         # 解析飞书文档配置
         if "feishu_docs" in data:

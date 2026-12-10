@@ -128,9 +128,12 @@ class AIErrorAlerter:
             suppressed_count = suppressed
 
         # 发送放到守护线程：本次请求已经失败了，不该再为告警多等 5 秒
+        # ⚠️ copy_context().run 透传 trace_id，否则告警线程日志 request_id 为 "-"
+        import contextvars
+        _ctx = contextvars.copy_context()
         threading.Thread(
-            target=self._send_safe,
-            args=(error_type, detail, provider, model, mode, session_id, source, query_preview, suppressed_count),
+            target=_ctx.run,
+            args=(self._send_safe, error_type, detail, provider, model, mode, session_id, source, query_preview, suppressed_count),
             daemon=True,
             name="ai-error-alert",
         ).start()

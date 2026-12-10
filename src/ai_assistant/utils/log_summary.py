@@ -435,6 +435,19 @@ def fingerprint(text: str) -> str:
         return "?" * FINGERPRINT_CHARS
 
 
+# tool_use_id / tool_call_id 在日志里的展示长度（形如 toolu_01Abc... / call_xxx，
+# 只需能在同一请求的几条日志间区分和配对，不需要全长）
+TOOL_ID_CHARS = 14
+
+
+def short_id(value: Any) -> str:
+    """工具调用 id 的短形式（仅用于日志配对，不是业务标识）。Anthropic / OpenAI 通道共用。"""
+    s = "" if value is None else str(value)
+    if not s:
+        return "<缺失>"
+    return s if len(s) <= TOOL_ID_CHARS else s[:TOOL_ID_CHARS] + ".."
+
+
 def summarize_text(value: Any, *, limit: int = None, label: str = "text") -> str:
     """
     把任意文本压成一行可排查的摘要，**绝不输出全文**。

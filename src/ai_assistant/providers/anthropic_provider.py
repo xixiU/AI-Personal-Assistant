@@ -7,12 +7,13 @@ Anthropic Claude Provider
 支持 Agentic 模式：Claude 可以主动调用工具（如代码搜索、文件读取）进行多轮排查。
 """
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 import anthropic
 import json
 import re
 import time
+import uuid
 
 from ai_assistant.core.ai_provider import (
     AIProvider,
@@ -40,6 +41,9 @@ from ai_assistant.core.ai_provider import (
 )
 from ai_assistant.core.models import Message
 from ai_assistant.utils.log_summary import summarize_obj, summarize_text
+# _short_id 已迁到 log_summary（OpenAI 通道共用）；保留别名，文件内调用点无需改动
+from ai_assistant.utils.log_summary import short_id as _short_id
+from ai_assistant.utils.tool_log import log_tool_start, log_tool_end, tool_status
 
 
 # ============================================================================
@@ -69,9 +73,7 @@ from ai_assistant.utils.log_summary import summarize_obj, summarize_text
 # 骨架日志最多展开的消息条数（超长对话只打前 N 条，避免一行日志撑爆终端）
 _SKELETON_MAX_MSGS = 40
 
-# tool_use_id 在骨架里的展示长度（Anthropic 的 id 形如 toolu_01Abc...，
-# 只需要能在同一条日志里区分和配对，不需要全长）
-_TOOL_ID_CHARS = 14
+# tool_use_id 展示长度见 log_summary.TOOL_ID_CHARS（与 OpenAI 通道共用）
 
 # error_detail（会进飞书告警）里上游错误文案的摘要窗口。
 #
@@ -111,14 +113,6 @@ _TOOL_FORMAT_400_HINTS = (
     "invalid tool",
     "request_body_invalid",
 )
-
-
-def _short_id(value: Any) -> str:
-    """tool_use_id 的短形式（仅用于日志配对，不是业务标识）"""
-    s = "" if value is None else str(value)
-    if not s:
-        return "<缺失>"
-    return s if len(s) <= _TOOL_ID_CHARS else s[:_TOOL_ID_CHARS] + ".."
 
 
 def _describe_block(block: Any) -> str:
@@ -433,6 +427,14 @@ def audit_api_messages(api_messages: Any) -> List[str]:
             use_ids = [b.get("id") for b in _iter_blocks(msg) if b.get("type") == "tool_use"]
             if not use_ids:
                 continue
+            # 防回归：同一 assistant 消息里 tool_use id 重复，上游同样以 400 拒绝；
+            # 原先只查了 tool_result 重复，这里漏报（test_audit_reports_duplicate_tool_use_id）
+            dup_use = sorted({str(x) for x in use_ids if x and use_ids.count(x) > 1})
+            if dup_use:
+                issues.append(
+                    f"msg[{i}] 的 tool_use({','.join(_short_id(x) for x in dup_use)}) "
+                    f"同一 id 出现多次，上游会拒绝"
+                )
 
             nxt = api_messages[i + 1] if i + 1 < len(api_messages) else None
             if nxt is None:
@@ -454,6 +456,12 @@ def audit_api_messages(api_messages: Any) -> List[str]:
             ]
             missing = [x for x in use_ids if x not in result_ids]
             orphan = [x for x in result_ids if x not in use_ids]
+            dup = sorted({str(x) for x in result_ids if result_ids.count(x) > 1})
+            if dup:
+                issues.append(
+                    f"msg[{i+1}] 的 tool_result({','.join(_short_id(x) for x in dup)}) "
+                    f"同一 tool_use_id 出现多次，上游会拒绝"
+                )
             if missing:
                 issues.append(
                     f"msg[{i}] 的 tool_use({','.join(_short_id(x) for x in missing)}) "
@@ -755,6 +763,61 @@ def collect_assistant_content(response_content: Any) -> tuple:
     return assistant_content, tool_uses, notes
 
 
+# 二级模型（DeepSeek 等 Anthropic 兼容端点）不接受的块类型
+_SECONDARY_DROP_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+_SECONDARY_IMAGE_PLACEHOLDER = "[图片：当前回退模型不支持图片输入，已省略]"
+
+
+def sanitize_for_secondary(api_kwargs: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """
+    生成发给二级模型的请求参数副本，清理/转换不兼容内容（不修改入参）。
+
+    - image 块（含 tool_result.content 内嵌的）→ 占位 text 块
+    - thinking / redacted_thinking 块 → 丢弃
+    - 清理后 content 为空 → 补占位 text，避免空 content 400
+    tools、tool_use、tool_result 结构保持不变（兼容端点支持），配对合法性由调用方 audit。
+
+    防回归：回退请求禁止再直接 {**api_kwargs, "model": ...} 原样转发。
+
+    Returns:
+        (新 kwargs, 统计 {"image": n, "thinking": n})
+    """
+    import copy
+    stats = {"image": 0, "thinking": 0}
+
+    def _clean_blocks(blocks: List[Any]) -> List[Any]:
+        out: List[Any] = []
+        for b in blocks:
+            if not isinstance(b, dict):
+                out.append(b)
+                continue
+            bt = b.get("type")
+            if bt == "image":
+                stats["image"] += 1
+                out.append({"type": "text", "text": _SECONDARY_IMAGE_PLACEHOLDER})
+                continue
+            if bt in _SECONDARY_DROP_BLOCK_TYPES:
+                stats["thinking"] += 1
+                continue
+            if bt == "tool_result" and isinstance(b.get("content"), list):
+                nb = dict(b)
+                inner = _clean_blocks(b["content"])
+                nb["content"] = inner or "（工具无返回内容）"
+                out.append(nb)
+                continue
+            out.append(b)
+        return out
+
+    new_kwargs = dict(api_kwargs)
+    msgs = copy.deepcopy(api_kwargs.get("messages") or [])
+    for m in msgs:
+        if isinstance(m, dict) and isinstance(m.get("content"), list):
+            cleaned = _clean_blocks(m["content"])
+            m["content"] = cleaned or [{"type": "text", "text": "（内容已省略）"}]
+    new_kwargs["messages"] = msgs
+    return new_kwargs, stats
+
+
 class AnthropicProvider(AIProvider):
     """Anthropic Claude Provider"""
 
@@ -766,6 +829,7 @@ class AnthropicProvider(AIProvider):
         timeout: int = 90,
         feedback_manager=None,
         secondary_config: Optional[Dict[str, Any]] = None,
+        timeout_retries: int = 2,
     ):
         """
         Args:
@@ -780,6 +844,12 @@ class AnthropicProvider(AIProvider):
         self.model = model
         self.timeout = timeout
         self.feedback_manager = feedback_manager
+        # 主回答 APITimeoutError 时主模型重试次数（ai.timeout_retries，默认 2），
+        # 全部超时后才回退二级模型；连接错误/5xx 不受影响。
+        try:
+            self.timeout_retries: int = max(0, int(timeout_retries))
+        except (TypeError, ValueError):
+            self.timeout_retries = 2
 
         # 初始化 Anthropic 客户端
         # max_retries=0：SDK 默认自动重试 2 次，与 _call_with_retry 的业务重试叠加后
@@ -960,11 +1030,21 @@ class AnthropicProvider(AIProvider):
         from ai_assistant.core.trace_context import get_trace_id
 
         sec_model = str(self.secondary_model)
-        fallback_kwargs = {**api_kwargs, "model": sec_model}
+        # ⚠️ 不能原样转发：清理二级模型不兼容的块（image/thinking），再过结构自检
+        fallback_kwargs, stats = sanitize_for_secondary(api_kwargs)
+        fallback_kwargs["model"] = sec_model
+        issues = audit_api_messages(fallback_kwargs.get("messages"))
+        if issues:
+            logger.error(
+                f"{mode} 模式回退请求自检不通过，不发送二级模型: request_id={get_trace_id()}, "
+                f"issues={'; '.join(issues)}"
+            )
+            raise primary_error
         sec_client = self.secondary_client.with_options(timeout=self.secondary_timeout, max_retries=0)
         logger.warning(
             f"{mode} 模式主模型失败，回退二级模型重试 1 次: request_id={get_trace_id()}, "
-            f"fallback_from={self.model}, fallback_to={sec_model}, error={type(primary_error).__name__}"
+            f"fallback_from={self.model}, fallback_to={sec_model}, error={type(primary_error).__name__}, "
+            f"sanitized_image={stats['image']}, sanitized_thinking={stats['thinking']}"
         )
         started = time.time()
         try:
@@ -974,6 +1054,8 @@ class AnthropicProvider(AIProvider):
                 f"{mode} 模式二级模型回退也失败，以主模型原错误结束: request_id={get_trace_id()}, "
                 f"fallback_from={self.model}, fallback_to={sec_model}, "
                 f"secondary_error={type(sec_error).__name__}, "
+                f"secondary_status={getattr(sec_error, 'status_code', '-')}, "
+                f"upstream_request_id={getattr(sec_error, 'request_id', None) or '-'}, "
                 f"elapsed_ms={int((time.time() - started) * 1000)}"
             )
             raise primary_error from sec_error
@@ -986,7 +1068,55 @@ class AnthropicProvider(AIProvider):
 
     def _call_with_retry(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
         """
-        主回答模型调用的统一入口（agentic / standard / operations 三条路径共用）
+        主回答模型调用的统一入口：生成 call_id，开始/结束日志成对打印（结束日志在 finally，异常也必打）。
+
+        防回归：
+        1. 内部重试（主模型重试、二级回退、refusal 截断、图片降级）共用同一个 call_id，
+           内部递归一律调 _call_with_retry_guarded / _call_with_retry_core，不要回调本函数；
+        2. 耗时只在这里的结束日志打印，调用方不要再打 elapsed，避免同一次调用打两遍。
+        参数与返回值同 _call_with_retry_core。
+        """
+        from ai_assistant.core.trace_context import set_call_id
+        call_id = uuid.uuid4().hex[:8]
+        # 工具日志通过 ContextVar 读取 call_id。⚠️ 这里只设置、不还原：工具是在本函数
+        # 返回之后才执行的，如果在 finally 里还原，工具日志的 call_id 会变成 "-"。
+        # call_id 一直保留到下一次 LLM 调用覆盖；跨请求的清理放在请求入口设置 trace_id 之后。
+        set_call_id(call_id)
+        started = time.time()
+        logger.info(
+            f"{mode} 模式 LLM 调用开始: call_id={call_id}, model={api_kwargs.get('model')}, "
+            f"messages={len(api_kwargs.get('messages') or [])}, tools={len(api_kwargs.get('tools') or [])}"
+        )
+        outcome = "exception"
+        detail = "-"
+        try:
+            response, error_result = self._call_with_retry_guarded(
+                mode, doc_context, _refusal_retried, **api_kwargs)
+            if error_result:
+                outcome = "error"
+                meta = error_result[1] if len(error_result) > 1 and isinstance(error_result[1], dict) else {}
+                detail = f"error={meta.get('error', '-')}"
+            else:
+                outcome = "ok"
+                usage = getattr(response, "usage", None)
+                detail = (
+                    f"stop_reason={getattr(response, 'stop_reason', '-')}, "
+                    f"tokens(input:{getattr(usage, 'input_tokens', '-')}, "
+                    f"output:{getattr(usage, 'output_tokens', '-')})"
+                )
+            return response, error_result
+        except Exception as e:
+            detail = self._err_brief(e)
+            raise
+        finally:
+            logger.info(
+                f"{mode} 模式 LLM 调用结束: call_id={call_id}, outcome={outcome}, {detail}, "
+                f"elapsed_ms={int((time.time() - started) * 1000)}"
+            )
+
+    def _call_with_retry_guarded(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
+        """
+        图片降级层（由 _call_with_retry 调用，agentic / standard / operations 三条路径共用）
 
         在 _call_with_retry_core（临时错误重试、二级回退、refusal 截断）外再包一层图片降级：
         模型/网关因图片返回 400 时，把 messages 里的图片换成占位文本，只重试一次；
@@ -1053,7 +1183,10 @@ class AnthropicProvider(AIProvider):
                 sec_client = self.secondary_client.with_options(
                     timeout=self.secondary_timeout, max_retries=0)
                 logger.info(f"{mode} 模式主模型熔断中，直接使用二级模型: model={sec_model}")
-                sec_response = sec_client.messages.create(**{**api_kwargs, "model": sec_model})
+                # 熔断期同样必须清理不兼容块（与 _call_secondary_fallback 一致）
+                cb_kwargs, _ = sanitize_for_secondary(api_kwargs)
+                cb_kwargs["model"] = sec_model
+                sec_response = sec_client.messages.create(**cb_kwargs)
             except Exception as e:
                 logger.warning(
                     f"{mode} 模式熔断期二级模型失败，回到常规路径: error={type(e).__name__}")
@@ -1062,10 +1195,16 @@ class AnthropicProvider(AIProvider):
                     sec_response, mode, doc_context, _refusal_retried, api_kwargs)
                 return retried if retried is not None else (sec_response, None)
 
-        for attempt in range(2):
+        # 防回归：超时先在主模型重试 self.timeout_retries 次，全部超时才回退二级；
+        # 连接错误/5xx 维持原策略（有二级直接回退，无二级 2 秒后主模型重试 1 次）。
+        # 熔断计数每条请求只在放弃主模型时记 1 次，不随重试次数累加。
+        timeout_count = 0
+        generic_retried = False
+        on_secondary = False
+        while True:
             try:
-                if attempt == 1 and use_secondary and last_error is not None:
-                    # 第 2 次走二级模型；失败时抛回主模型原错误（见 _call_secondary_fallback）
+                if on_secondary:
+                    # 走二级模型；失败时抛回主模型原错误（见 _call_secondary_fallback）
                     response = self._call_secondary_fallback(mode, last_error, api_kwargs)
                 else:
                     response = self.client.messages.create(**api_kwargs)
@@ -1081,47 +1220,59 @@ class AnthropicProvider(AIProvider):
                 return response, None
 
             except anthropic.APITimeoutError as e:
-                if attempt == 0:
+                if not on_secondary:
                     last_error = e
+                    if timeout_count < self.timeout_retries:
+                        timeout_count += 1
+                        logger.warning(
+                            f"{mode} 模式 API 请求超时，主模型重试 {timeout_count}/{self.timeout_retries}")
+                        if not use_secondary:
+                            time.sleep(2)
+                        continue
                     self._record_primary_failure()
-                    if not use_secondary:
-                        logger.warning(f"{mode} 模式 API 请求超时，2 秒后重试")
-                        time.sleep(2)
-                    continue
+                    if use_secondary:
+                        on_secondary = True
+                        continue
                 logger.error(f"{mode} 模式 API 请求超时（重试后仍失败）")
                 return None, (
                     "⏱️ AI 服务响应超时，请稍后重试",
                     {
                         "mode": mode.lower(), "error": "timeout",
                         "error_detail": f"APITimeoutError: {e}",
-                        "model_used": self._retry_model_used(use_secondary),
+                        **self._fallback_error_meta(last_error, e, on_secondary),
                     }
                 )
 
             except anthropic.APIConnectionError as e:
-                if attempt == 0:
+                if not on_secondary and not generic_retried:
                     last_error = e
                     self._record_primary_failure()
-                    if not use_secondary:
-                        logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {e}")
+                    if use_secondary:
+                        on_secondary = True
+                    else:
+                        generic_retried = True
+                        logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {self._err_brief(e)}")
                         time.sleep(2)
                     continue
-                logger.error(f"{mode} 模式 API 连接失败（重试后仍失败）: {e}")
+                logger.error(f"{mode} 模式 API 连接失败（重试后仍失败）: {self._err_brief(e)}")
                 return None, (
                     "🔌 AI 服务连接失败，请检查网络或稍后重试",
                     {
                         "mode": mode.lower(), "error": "connection",
                         "error_detail": f"APIConnectionError: {e}",
-                        "model_used": self._retry_model_used(use_secondary),
+                        **self._fallback_error_meta(last_error, e, on_secondary),
                     }
                 )
 
             except anthropic.APIStatusError as e:
                 # 5xx 错误可重试
-                if e.status_code >= 500 and attempt == 0:
+                if e.status_code >= 500 and not on_secondary and not generic_retried:
                     last_error = e
                     self._record_primary_failure()
-                    if not use_secondary:
+                    if use_secondary:
+                        on_secondary = True
+                    else:
+                        generic_retried = True
                         logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
                         time.sleep(2)
                     continue
@@ -1165,16 +1316,36 @@ class AnthropicProvider(AIProvider):
             api_kwargs["system"] = original_system.replace(doc_context, truncated_context)
 
         # 递归调用，标记已重试（最多重试 1 次）
-        return self._call_with_retry(
+        # 防回归：走 guarded 而非 _call_with_retry，保持同一个 call_id
+        return self._call_with_retry_guarded(
             mode=mode,
             doc_context=truncated_context,
             _refusal_retried=True,
             **api_kwargs
         )
 
-    def _retry_model_used(self, use_secondary: bool) -> str:
-        """重试后仍失败时最后实际调用的模型（用于日志/告警的 model 字段）。"""
-        return str(self.secondary_model) if use_secondary else str(self.model)
+    @staticmethod
+    def _err_brief(err: Optional[BaseException]) -> str:
+        """错误摘要：只含类型/status/上游 request-id，禁止带 str(e)（可能回显用户原文）。"""
+        if err is None:
+            return "-"
+        return (
+            f"{type(err).__name__}(status={getattr(err, 'status_code', '-')}, "
+            f"upstream_request_id={getattr(err, 'request_id', None) or '-'})"
+        )
+
+    def _fallback_error_meta(self, last_error: Optional[BaseException],
+                             final_error: BaseException, on_secondary: bool) -> Dict[str, str]:
+        """
+        失败 metadata：主/二级错误分开记录。
+        二级失败时 _call_secondary_fallback 以 `raise primary_error from sec_error` 抛出，
+        二级错误在 final_error.__cause__。失败时不写 model_used（没有模型给出回复）。
+        """
+        meta = {"primary_error": self._err_brief(last_error or final_error)}
+        if on_secondary:
+            cause = getattr(final_error, "__cause__", None)
+            meta["secondary_error"] = self._err_brief(cause) if cause else "skipped"
+        return meta
 
     def _call_subcall(
         self,
@@ -1347,7 +1518,7 @@ class AnthropicProvider(AIProvider):
             )
             return result
         except Exception as e:
-            log_subcall_degraded("keyword_extraction", f"API 调用失败，返回降级值: {e}", "", query_text[:50])
+            log_subcall_degraded("keyword_extraction", f"API 调用失败，返回降级值: {self._err_brief(e)}", "", query_text[:50])
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
@@ -1386,7 +1557,7 @@ class AnthropicProvider(AIProvider):
                 )
             return result
         except Exception as e:
-            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {e}", "", query_text[:50])
+            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._err_brief(e)}", "", query_text[:50])
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
             if result.is_attack:
                 logger.info(
@@ -1396,7 +1567,7 @@ class AnthropicProvider(AIProvider):
             return result
         except Exception as e:
             # fail-open：判定链路异常不阻断正常用户
-            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {e}", "", query_text[:50])
+            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._err_brief(e)}", "", query_text[:50])
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
 
     @staticmethod
@@ -1746,7 +1917,7 @@ class AnthropicProvider(AIProvider):
             )
             logger.info(f"Refusal 告警已发送: mode={mode}, round={round_num}, tokens={input_tokens}")
         except Exception as e:
-            logger.error(f"发送 refusal 告警失败: {e}", exc_info=True)
+            logger.error(f"发送 refusal 告警失败: {self._err_brief(e)}", exc_info=True)
 
     def _send_with_context(
         self,
@@ -2168,9 +2339,6 @@ class AnthropicProvider(AIProvider):
                 logger.debug(f"请求体骨架(round={round_num}): {describe_api_messages(api_messages)}")
 
             try:
-                # 记录本轮开始时间
-                round_start = time.time()
-
                 # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
                 response, error_result = self._call_with_retry(
                     mode="Agentic",
@@ -2189,14 +2357,9 @@ class AnthropicProvider(AIProvider):
                 # input_tokens 必须跟着打：兼容网关常把它回成 0 或固定小值
                 # （现场 3442 字符提问 + 长 system prompt 却报 input:4），
                 # 这时 token 数不可信，排查要改看请求体骨架里的字符数。
-
-                # 计算本轮耗时
-                elapsed_ms = int((time.time() - round_start) * 1000)
-
                 logger.info(
                     f"Claude 响应: stop_reason={response.stop_reason}, "
-                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
-                    f"elapsed={elapsed_ms}ms"
+                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
                 # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
@@ -2250,10 +2413,11 @@ class AnthropicProvider(AIProvider):
                             final_text += block.text
                     logger.info(f"Agentic 完成: 总轮数={round_num}, 最终回复={len(final_text)}字符, preview={final_text[:100]!r}")
 
-                    # 构建 metadata（Agentic 模式）
+                    # 构建 metadata（Agentic 模式）；model_used 取实际回复的模型（回退时为二级模型）
                     metadata = {
                         "mode": "agentic",
                         "tool_rounds": round_num,
+                        "model_used": str(getattr(response, "model", None) or self.model),
                     }
 
                     return (final_text or "抱歉，未能生成有效回复。"), metadata
@@ -2275,13 +2439,19 @@ class AnthropicProvider(AIProvider):
                     from ai_assistant.core.progress_context import report_progress
                     report_progress("tool", names)
                     import concurrent.futures
+                    import contextvars
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tool_uses), 5)) as executor:
                         futures = {}
                         start_times = {}
                         for tool_use in tool_uses:
+                            # 参数不落盘，只打工具名 + tool_use_id 供与完成/失败日志配对
+                            log_tool_start(tool_use.name, tool_use.id)
                             tool_start = time.time()
+                            # ⚠️ 每个任务各 copy 一份 context，透传 trace_id（线程池不继承 ContextVar）
+                            ctx = contextvars.copy_context()
                             future = executor.submit(
-                                self._execute_tool, tool_use.name, tool_use.input, log_tools=log_tools, doc_tools=doc_tools
+                                ctx.run, self._execute_tool, tool_use.name, tool_use.input,
+                                log_tools=log_tools, doc_tools=doc_tools
                             )
                             futures[future] = tool_use
                             start_times[future] = tool_start
@@ -2322,9 +2492,11 @@ class AnthropicProvider(AIProvider):
                                     "tool_use_id": tool_use.id,
                                     "content": result_str
                                 })
-                                logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符, elapsed={tool_elapsed}ms")
+                                log_tool_end(tool_name, tool_use.id, tool_status(result), tool_elapsed, len(result_str))
                             except Exception as e:
-                                logger.error(f"并行工具 {tool_name} 失败: {e}")
+                                # future.result(timeout=30) 超时抛 concurrent.futures.TimeoutError → status=timeout
+                                log_tool_end(tool_name, tool_use.id, tool_status(exc=e),
+                                             int((time.time() - tool_start) * 1000), exc=e)
                                 tool_results.append({
                                     "type": "tool_result",
                                     "tool_use_id": tool_use.id,
@@ -2339,10 +2511,10 @@ class AnthropicProvider(AIProvider):
                         # 日志工具的参数是用户的案号/单号等关键词，结果是日志正文，都不落盘；
                         # 规模与耗时由 LogTools.execute 自己记
                         is_log_tool = tool_name in LOG_TOOL_NAMES
-                        if is_log_tool:
-                            logger.info(f"执行工具: {tool_name}")
-                        else:
-                            logger.info(f"执行工具: {tool_name}({tool_input})")
+                        # 参数不落盘（可能含用户案号/单号），只打工具名 + tool_use_id 供配对
+                        log_tool_start(tool_name, tool_use.id)
+                        # try 之前赋值：异常分支也要算 elapsed_ms
+                        tool_start = time.time()
 
                         try:
                             # 进度上报只带工具名，不带 tool_input（日志工具参数含用户案号/单号等敏感关键词）
@@ -2383,7 +2555,7 @@ class AnthropicProvider(AIProvider):
                             # 只打规模和摘要：这里曾把 6677 字符的 Java 源码整段
                             # 打进日志，既违反「不记录完整内容」，也把流程日志冲没了。
                             # 与并行分支保持一致（原先并行只打长度、串行打全文）。
-                            logger.info(f"工具 {tool_name} 完成: {len(result_str):,} 字符, elapsed={tool_elapsed}ms")
+                            log_tool_end(tool_name, tool_use.id, tool_status(result), tool_elapsed, len(result_str))
                             if not is_log_tool:
                                 # summarize_obj 对 80 字符内的单行字符串原样透传，日志命中行会整行落盘
                                 logger.debug("工具 {} 结果: {}", tool_name, summarize_obj(result))
@@ -2406,13 +2578,23 @@ class AnthropicProvider(AIProvider):
                                     logger.warning(f"⚠️ 第{repo_switch_count}次切换仓库，性能损耗较大")
 
                         except Exception as e:
-                            logger.error(f"工具 {tool_name} 执行失败: {e}")
+                            log_tool_end(tool_name, tool_use.id, tool_status(exc=e),
+                                         int((time.time() - tool_start) * 1000), exc=e)
                             tool_results.append({
                                 "type": "tool_result",
                                 "tool_use_id": tool_use.id,
                                 "content": json.dumps({"error": str(e)}, ensure_ascii=False),
                                 "is_error": True
                             })
+
+                # 按 tool_use 调用顺序重排 tool_result。
+                # 并行分支用 as_completed 收集，结果按完成先后排列；Anthropic 官方允许，
+                # 但现场兼容网关疑似按位置配对，乱序即回 "Invalid tool use format.
+                # | REQUEST_BODY_INVALID"，而本地自检（只查 id 配对）报告无问题。
+                # 裁剪重试也救不了：下一轮模型再并行又会乱序。重排对官方端点无副作用。
+                if len(tool_results) > 1:
+                    order = {tu.id: idx for idx, tu in enumerate(tool_uses)}
+                    tool_results.sort(key=lambda r: order.get(r.get("tool_use_id"), len(order)))
 
                 # 将工具结果加入对话历史
                 api_messages.append({"role": "user", "content": tool_results})
@@ -2496,7 +2678,7 @@ class AnthropicProvider(AIProvider):
                     "error_detail": ", ".join(detail_parts),
                 }
             except Exception as e:
-                logger.error(f"Agentic 循环异常: {e}", exc_info=True)
+                logger.error(f"Agentic 循环异常: {self._err_brief(e)}", exc_info=True)
                 return f"❌ 排查过程出错: {str(e)}", {
                     "mode": "agentic", "error": "exception",
                     "error_detail": f"{type(e).__name__}: {e}",
@@ -2811,9 +2993,6 @@ class AnthropicProvider(AIProvider):
                 logger.debug(f"请求体骨架(round={round_num}): {describe_api_messages(api_messages)}")
 
             try:
-                # 记录本轮开始时间
-                round_start = time.time()
-
                 # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
                 response, error_result = self._call_with_retry(
                     mode="Operations",
@@ -2829,13 +3008,9 @@ class AnthropicProvider(AIProvider):
                 if error_result:
                     return error_result
 
-                # 计算本轮耗时
-                elapsed_ms = int((time.time() - round_start) * 1000)
-
                 logger.info(
                     f"Claude 响应: stop_reason={response.stop_reason}, "
-                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
-                    f"elapsed={elapsed_ms}ms"
+                    f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
 
                 # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
@@ -2891,10 +3066,11 @@ class AnthropicProvider(AIProvider):
                             final_text += block.text
                     logger.info(f"Operations 完成: 总轮数={round_num}, 最终回复={len(final_text)}字符, preview={final_text[:100]!r}")
 
-                    # 构建 metadata（Operations 模式）
+                    # 构建 metadata（Operations 模式）；model_used 取实际回复的模型（回退时为二级模型）
                     metadata = {
                         "mode": "operations",
                         "tool_rounds": round_num,
+                        "model_used": str(getattr(response, "model", None) or self.model),
                     }
 
                     return (final_text or "抱歉，未能生成有效回复。"), metadata
@@ -2905,13 +3081,20 @@ class AnthropicProvider(AIProvider):
                 for tool_use in tool_uses:
                     tool_name = tool_use.name
                     tool_input = tool_use.input
-                    logger.info(f"执行运维工具: {tool_name}({tool_input})")
+                    # 参数不落盘，只打工具名 + tool_use_id 供配对
+                    log_tool_start(tool_name, tool_use.id)
+                    # try 之前赋值：异常分支也要算 elapsed_ms
+                    tool_start = time.time()
 
                     try:
                         # 进度上报只带工具名，不带 tool_input
                         from ai_assistant.core.progress_context import report_progress
                         report_progress("tool", tool_name)
+                        # tool_start/tool_elapsed 曾缺失：第 2979 行日志抛 NameError，被下方 except 接住后
+                        # 又追加一条同 tool_use_id 的错误结果 → 重复 tool_result → 上游 400。
+                        tool_start = time.time()
                         result = self._execute_operations_tool(tool_name, tool_input, chat_id=chat_id)
+                        tool_elapsed = int((time.time() - tool_start) * 1000)
                         result_str = json.dumps(result, ensure_ascii=False)
 
                         # === 限制工具结果大小，避免超限 ===
@@ -2967,11 +3150,13 @@ class AnthropicProvider(AIProvider):
                             "content": result_str
                         })
                         # 只打规模和摘要，不打全文（运维工具会回传整段远端日志）
-                        logger.info(f"运维工具 {tool_name} 完成: {len(result_str)} 字符, elapsed={tool_elapsed}ms")
+                        # 运维工具以 success=False 作为明确失败标志 → status=error
+                        log_tool_end(tool_name, tool_use.id, tool_status(result), tool_elapsed, len(result_str))
                         logger.debug("运维工具 {} 结果: {}", tool_name, summarize_obj(result))
 
                     except Exception as e:
-                        logger.error(f"运维工具 {tool_name} 执行失败: {e}")
+                        log_tool_end(tool_name, tool_use.id, tool_status(exc=e),
+                                     int((time.time() - tool_start) * 1000), exc=e)
                         tool_results.append({
                             "type": "tool_result",
                             "tool_use_id": tool_use.id,
@@ -3037,7 +3222,7 @@ class AnthropicProvider(AIProvider):
                     "error_detail": ", ".join(detail_parts),
                 }
             except Exception as e:
-                logger.error(f"Operations 循环异常: {e}", exc_info=True)
+                logger.error(f"Operations 循环异常: {self._err_brief(e)}", exc_info=True)
                 return f"❌ 运维操作过程出错: {str(e)}", {
                     "mode": "operations", "error": "exception",
                     "error_detail": f"{type(e).__name__}: {e}",
@@ -3277,7 +3462,7 @@ class AnthropicProvider(AIProvider):
             return result
 
         except Exception as e:
-            logger.error(f"运维工具 {tool_name} 执行异常: {e}", exc_info=True)
+            logger.error(f"运维工具 {tool_name} 执行异常: {self._err_brief(e)}", exc_info=True)
             return {"success": False, "error": str(e), "data": None}
 
     def _should_fallback_to_operations(
@@ -3444,7 +3629,7 @@ class AnthropicProvider(AIProvider):
             return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
 
         except Exception as e:
-            logger.error(f"降级到代码排查模式失败: {e}", exc_info=True)
+            logger.error(f"降级到代码排查模式失败: {self._err_brief(e)}", exc_info=True)
             # 降级失败，返回原始 RAG 回答（如果有）
             if original_rag_answer:
                 return (original_rag_answer, {"mode": "rag", "fallback": "failed", "error": str(e)})
@@ -3525,9 +3710,6 @@ class AnthropicProvider(AIProvider):
 
             system_prompt = "\n\n".join(system_parts)
 
-            # 记录调用开始时间
-            call_start = time.time()
-
             # 通用错误重试：timeout、connection、5xx、refusal 重试 1 次
             response, error_result = self._call_with_retry(
                 mode="RAG",
@@ -3541,9 +3723,6 @@ class AnthropicProvider(AIProvider):
             # 如果重试后仍失败（timeout/connection），直接返回
             if error_result:
                 return error_result
-
-            # 计算耗时
-            elapsed_ms = int((time.time() - call_start) * 1000)
 
             # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
             if response.stop_reason == "refusal":
@@ -3595,7 +3774,6 @@ class AnthropicProvider(AIProvider):
             logger.info(
                 f"Claude 回复已接收: {len(reply)} 字符, "
                 f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens}), "
-                f"elapsed={elapsed_ms}ms, "
                 f"preview={reply[:100]!r}"
             )
 
@@ -3627,6 +3805,8 @@ class AnthropicProvider(AIProvider):
             metadata = {
                 "mode": "rag",
                 "doc_count": doc_count,
+                # 实际回复的模型（回退时为二级模型）
+                "model_used": str(getattr(response, "model", None) or self.model),
             }
 
             return reply, metadata
@@ -3721,7 +3901,7 @@ class AnthropicProvider(AIProvider):
             )
             return True
         except Exception as e:
-            logger.warning(f"Anthropic 健康检查失败: {e}")
+            logger.warning(f"Anthropic 健康检查失败: {self._err_brief(e)}")
             return False
 
     def _build_feedback_prompt(self, session_id: Optional[str]) -> str:
@@ -3815,6 +3995,6 @@ class AnthropicProvider(AIProvider):
                 )
             return selected_indices
         except Exception as e:
-            log_subcall_degraded("doc_title_filter", f"API 调用失败: {e}", "", query[:50])
+            log_subcall_degraded("doc_title_filter", f"API 调用失败: {self._err_brief(e)}", "", query[:50])
             return []
 

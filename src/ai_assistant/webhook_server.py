@@ -1163,6 +1163,10 @@ class WebhookServer:
             call_done = threading.Event()
             call_result = {}  # {"reply": ..., "record_id": ..., "metadata": ..., "error": ...}
 
+            # ⚠️ 必须在主线程读取 trace_id：子线程不继承 ContextVar，在 _worker 内读取永远是 "-"
+            from ai_assistant.core.trace_context import get_trace_id
+            parent_trace = get_trace_id()
+
             def _worker():
                 """
                 工作线程：设置回调、调用 AI、写回上下文。
@@ -1171,11 +1175,12 @@ class WebhookServer:
                 call 结束后 finally 里 reset，防止线程池复用线程时串到下一个请求。
                 异常不外抛，只写进 call_result 让生成器推 error 事件。
                 """
-                # 继承主线程的 trace_id（线程池不会自动继承 ContextVar）
-                from ai_assistant.core.trace_context import get_trace_id
-                parent_trace = get_trace_id()
+                # 继承主线程的 trace_id（parent_trace 由闭包从主线程带入）
                 if parent_trace and parent_trace != "-":
                     set_trace_id(parent_trace)
+                # 线程是复用的：清掉上一个请求残留的 LLM call_id
+                from ai_assistant.core.trace_context import set_call_id
+                set_call_id(None)
 
                 progress_token = None
                 try:

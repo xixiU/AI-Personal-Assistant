@@ -64,6 +64,17 @@ def _make_timeout(exc_cls):
         return exc_cls("timeout")
 
 
+def _msgs():
+    """
+    合法的最小 messages。
+
+    防回归：不要再传 messages=[]。回退前 audit_api_messages 会把空数组判为非法，
+    直接拦截、不调用二级模型（anthropic_provider._call_secondary_fallback 的自检），
+    熔断/回退类用例会因此误失败。每次返回新列表，避免被原地改写后串用。
+    """
+    return [{"role": "user", "content": "你好"}]
+
+
 def _provider():
     p = AnthropicProvider(
         model="primary-model", api_key="test-key", base_url="https://gateway.example", timeout=90,
@@ -82,24 +93,39 @@ def test_circuit_opens_after_consecutive_primary_failures(real_exc):
     sec_create.return_value = MagicMock(stop_reason="end_turn")
 
     for _ in range(2):
-        resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=[])
+        resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=_msgs())
         assert err is None
-    assert p.client.messages.create.call_count == 2
+    # 每条请求：首次 + timeout_retries(默认 2) 次 = 3 次主模型调用；
+    # 熔断按请求计数（2 条请求即打开），不随重试次数累加
+    assert p.client.messages.create.call_count == 2 * (1 + p.timeout_retries)
     assert p._primary_circuit_open()
 
-    resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=[])
+    resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=_msgs())
     assert err is None
     # 熔断期主模型不再被调用，直接走二级模型
-    assert p.client.messages.create.call_count == 2
+    assert p.client.messages.create.call_count == 2 * (1 + p.timeout_retries)
     assert sec_create.call_args.kwargs["model"] == "secondary-model"
     assert p.model == "primary-model"
+
+
+def test_fallback_skipped_when_messages_empty(real_exc):
+    """自检兜底：messages 为空时回退请求必被上游 400，必须不调二级模型并返回错误。"""
+    p = _provider()
+    p.client.messages.create.side_effect = _make_timeout(real_exc.APITimeoutError)
+    sec_create = p.secondary_client.with_options.return_value.messages.create
+    sec_create.return_value = MagicMock(stop_reason="end_turn")
+
+    resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=[])
+
+    assert err is not None
+    assert sec_create.call_count == 0
 
 
 def test_primary_success_resets_circuit(real_exc):
     p = _provider()
     p._cb_failures = 2
     p.client.messages.create.return_value = MagicMock(stop_reason="end_turn")
-    resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=[])
+    resp, err = p._call_with_retry(mode="rag", model="primary-model", messages=_msgs())
     assert err is None and p._cb_failures == 0 and not p._primary_circuit_open()
 
 
@@ -127,7 +153,7 @@ def test_circuit_secondary_refusal_truncates_doc_and_retries_once(real_exc):
 
     resp, err = p._call_with_retry(
         mode="rag", doc_context=full_doc, model="primary-model",
-        system=f"SYS {full_doc}", messages=[])
+        system=f"SYS {full_doc}", messages=_msgs())
 
     assert err is None and resp is ok
     assert sec_create.call_count == 2
@@ -143,7 +169,7 @@ def test_circuit_secondary_refusal_retried_at_most_once(real_exc):
 
     resp, err = p._call_with_retry(
         mode="rag", doc_context="DOC-A\nDOC-B\nDOC-C", model="primary-model",
-        system="SYS DOC-A\nDOC-B\nDOC-C", messages=[])
+        system="SYS DOC-A\nDOC-B\nDOC-C", messages=_msgs())
 
     # 重试后仍 refusal：原样返回给调用方处理（告警/降级），不再递归
     assert err is None and resp is second

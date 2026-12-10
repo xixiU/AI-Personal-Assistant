@@ -1,7 +1,7 @@
 """
 主模型与二级模型互为回退（核心能力，各 1 条）：
 1. 子调用：二级模型超时 → 用主模型重试一次成功
-2. 主回答：主模型超时 → 用二级模型重试一次成功
+2. 主回答：主模型超时 → 主模型先重试 timeout_retries 次，仍超时才用二级模型重试一次成功
 两条都断言不修改共享的 self.client / self.model，且每次调用关闭 SDK 自动重试。
 """
 
@@ -97,10 +97,53 @@ def test_main_answer_primary_fails_falls_back_to_secondary(
     )
 
     assert error is None and response is ok
-    # 主模型只调 1 次（不再主模型自重试），二级只调 1 次，且用二级模型名
-    assert primary_client.messages.create.call_count == 1
+    # 超时：主模型先调 1 + timeout_retries(默认 2) = 3 次，全部超时才回退二级 1 次
+    assert primary_client.messages.create.call_count == 3
     sec_create = secondary_client.with_options.return_value.messages.create
     assert sec_create.call_count == 1
     assert sec_create.call_args.kwargs["model"] == "secondary-model"
     secondary_client.with_options.assert_called_once_with(timeout=30.0, max_retries=0)
     assert p.client is primary_client and p.model == "primary-model"
+
+
+def test_main_answer_timeout_retry_succeeds_on_primary_without_secondary(
+    real_exc: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """防回归：主模型超时 2 次、第 3 次成功时，不应回退二级模型。"""
+    p = _provider()
+    monkeypatch.setattr(ap.time, "sleep", lambda _s: None)
+    ok = MagicMock(stop_reason="end_turn")
+    t = _make_timeout(real_exc.APITimeoutError)
+    p.client.messages.create.side_effect = [t, t, ok]
+
+    response, error = p._call_with_retry(
+        mode="RAG", model=p.model, max_tokens=100, system="s",
+        messages=[{"role": "user", "content": "q"}],
+    )
+
+    assert error is None and response is ok
+    assert p.client.messages.create.call_count == 3
+    assert p.secondary_client.with_options.return_value.messages.create.call_count == 0
+    assert p._cb_failures == 0 and not p._primary_circuit_open()
+
+
+def test_main_answer_timeout_retries_zero_falls_back_immediately(
+    real_exc: types.SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """timeout_retries=0 时等价旧行为：主模型 1 次超时即回退二级。"""
+    p = _provider()
+    p.timeout_retries = 0
+    monkeypatch.setattr(ap.time, "sleep", lambda _s: None)
+    p.client.messages.create.side_effect = _make_timeout(real_exc.APITimeoutError)
+    ok = MagicMock(stop_reason="end_turn")
+    sec_create = p.secondary_client.with_options.return_value.messages.create
+    sec_create.return_value = ok
+
+    response, error = p._call_with_retry(
+        mode="RAG", model=p.model, max_tokens=100, system="s",
+        messages=[{"role": "user", "content": "q"}],
+    )
+
+    assert error is None and response is ok
+    assert p.client.messages.create.call_count == 1
+    assert sec_create.call_count == 1

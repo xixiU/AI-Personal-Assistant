@@ -166,6 +166,7 @@ class AIAssistant:
                 timeout=self.config.ai_timeout,
                 feedback_manager=self.feedback_manager,
                 secondary_config=secondary_config,
+                timeout_retries=getattr(self.config, "ai_timeout_retries", 2),
             )
         else:
             from ai_assistant.providers.openai_provider import OpenAIProvider
@@ -519,6 +520,9 @@ class AIAssistant:
 
         # 设置当前线程的 trace_id
         set_trace_id(trace_id)
+        # 线程是复用的：清掉上一个请求残留的 LLM call_id，避免工具日志关联错
+        from ai_assistant.core.trace_context import set_call_id
+        set_call_id(None)
 
         try:
             logger.info(f"⏱️  Event processing started (queue_size={self.event_queue.qsize()}, "

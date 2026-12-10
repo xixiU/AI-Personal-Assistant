@@ -47,6 +47,28 @@ def clear_trace_id():
     _trace_id_var.set(None)
 
 
+# 当前主回答 LLM 调用的 call_id（_call_with_retry 生成；工具日志读取用于关联）。
+# 链路：request_id(trace_id) → call_id → tool_use_id。线程池必须 copy_context 透传。
+_llm_call_id_var: ContextVar[Optional[str]] = ContextVar('llm_call_id', default=None)
+
+
+def set_call_id(call_id: Optional[str]) -> None:
+    """
+    设置当前 call_id。
+
+    ⚠️ 防回归：不要在 _call_with_retry 结束时还原 call_id。工具是在 LLM 返回之后才执行的，
+    还原后工具日志的 call_id 会变成 '-'，request_id → call_id → tool_use_id 这条链就断了。
+    跨请求的清理只在请求入口（main.py / webhook_server.py 设置 trace_id 之后）调用 set_call_id(None)。
+    """
+    _llm_call_id_var.set(call_id)
+
+
+def get_call_id() -> str:
+    """获取当前 call_id，没有则返回 '-'"""
+    call_id = _llm_call_id_var.get()
+    return call_id if call_id else "-"
+
+
 def with_new_trace_id():
     """
     生成并设置新的 trace_id

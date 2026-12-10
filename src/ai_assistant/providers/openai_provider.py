@@ -36,7 +36,8 @@ from ai_assistant.core.ai_provider import (
     ANSWER_PERSPECTIVE_PROMPT,
 )
 from ai_assistant.core.models import Message
-from ai_assistant.utils.log_summary import summarize_text
+from ai_assistant.utils.log_summary import summarize_text, short_id as _short_id
+from ai_assistant.utils.tool_log import log_tool_start, log_tool_end, tool_status
 
 # 服务端拒绝 tools 时错误文案里常见的词（Ollama/vLLM/LM Studio/各类网关措辞不一）
 _TOOLS_UNSUPPORTED_HINTS = ("tool", "function")
@@ -326,12 +327,22 @@ class OpenAIProvider(AIProvider):
                 result_chars = 0
                 for call in calls:
                     name = call["function"]["name"]
+                    # 只打工具名 + tool_call_id 供开始/完成配对；参数（案号等）不落盘，非白名单名不原样记录
+                    safe_name = name if name in LOG_TOOL_NAMES else "<unknown>"
+                    log_tool_start(safe_name, call["id"])
+                    tool_start = time.monotonic()
+                    # status 以显式标志判定，不看结果里有没有 "error" 键
+                    timed_out = False
+                    failed = False
                     tool_input, err = _parse_tool_arguments(call["function"]["arguments"])
                     if time.monotonic() - start > self.max_time:
+                        timed_out = True
                         tool_result = {"error": "已达到总时间限制，本次工具调用未执行"}
                     elif err:
+                        failed = True
                         tool_result = {"error": err}
                     elif name not in LOG_TOOL_NAMES:
+                        failed = True
                         available = ", ".join(sorted(LOG_TOOL_NAMES))
                         tool_result = {"error": f"未知工具: {name}，可用工具: {available}"}
                     else:
@@ -342,6 +353,10 @@ class OpenAIProvider(AIProvider):
                         tool_result = log_tools.execute(name, tool_input)
                     result_str = json.dumps(tool_result, ensure_ascii=False)
                     result_chars += len(result_str)
+                    tool_elapsed = int((time.monotonic() - tool_start) * 1000)
+                    log_tool_end(safe_name, call["id"],
+                                 tool_status(tool_result, timed_out=timed_out, failed=failed),
+                                 tool_elapsed, len(result_str))
                     api_messages.append(
                         {"role": "tool", "tool_call_id": call["id"], "content": result_str}
                     )

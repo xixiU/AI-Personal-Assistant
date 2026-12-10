@@ -1344,10 +1344,15 @@ class AIProvider(ABC):
         if error_type:
             try:
                 from ai_assistant.utils.ai_alert import report_ai_error
+                # 主/二级模型错误分开带上（只含类型/status/上游 request-id，不含 str(e)）
+                _detail = metadata.get("error_detail") or reply
+                for _k in ("primary_error", "secondary_error"):
+                    if metadata.get(_k):
+                        _detail = f"{_detail}, {_k}={metadata[_k]}"
                 report_ai_error(
                     error_type=str(error_type),
                     # 详情取原始回复：Provider 已把上游 message 写进回复文本
-                    detail=metadata.get("error_detail") or reply,
+                    detail=_detail,
                     provider=provider_name,
                     # 回退后实际调用的模型（Provider 写入 model_used），缺省为主模型
                     model=str(metadata.get("model_used") or model_name),
