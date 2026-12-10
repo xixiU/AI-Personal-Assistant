@@ -34,6 +34,7 @@ from ai_assistant.core.ai_provider import (
     parse_doc_index_list,
     log_subcall_degraded,
     wrap_user_data,
+    detect_insufficient_answer,
     _join_prefill,
     extract_first_json_object,
     ANSWER_PERSPECTIVE_PROMPT,
@@ -2973,10 +2974,20 @@ class AnthropicProvider(AIProvider):
         if doc_count == 0:
             return True
 
+        # 规则预判（fd20928aa6f6）：明确的"无法确定/推测+请提供代码"直接降级，LLM 作补充。
+        # 日志只打规则名与长度，不落回答原文。
+        rule_hit = detect_insufficient_answer(ai_answer)
+        if rule_hit:
+            logger.info(
+                f"RAG 回答质量评估: valid=False, decided_by=rule, rule={rule_hit}, "
+                f"answer_len={len(ai_answer or '')}"
+            )
+            return True
+
         # 截取回答头尾片段降低评估延迟（完整回答可能数千字）
         answer_snippet = ai_answer
         if len(ai_answer) > 2000:
-            # 取前 400 字 + 后 400 字，中间用省略号连接
+            # 取前 500 字 + 后 500 字，中间用省略号连接
             answer_snippet = ai_answer[:500] + "\n...(中间省略)...\n" + ai_answer[-500:]
 
         # 使用 wrap_user_data 定界，防止回答内容被当作指令
@@ -2984,9 +2995,11 @@ class AnthropicProvider(AIProvider):
 
 判断标准：
 - 如果回答明确表示"文档中没有相关信息"、"无法定位"、"暂无解决方案"、"没有权限"、"没有工具"等，则判定为无效
-- 如果回答提供了具体的解决方案、原因分析、或有价值的信息（包括引用文档内容），则判定为有效
-- 如果回答引用了文档（如"根据XX文档，配置项A可以设置为..."），即使未完全解答，也视为有效
+- 如果回答的结论是"无法确定"、"不了解"、"无法判断"，或核心结论只是"推测"、"需要在你们的环境里核实"，则判定为无效
+- 如果回答要求用户自己去搜索代码/配置/日志，或请用户"提供代码片段、配置、日志"后才能判断，则判定为无效
 - 如果回答建议"查看代码"、"需要排查代码"、"建议代码审查"，则判定为无效
+- 只有当回答基于文档给出了明确的结论、解决方案或原因分析时，才判定为有效，或用户；仅给出排查方向或猜测不算有效
+- 回答完整给出结论后，末尾附带"如有疑问请联系XX"之类的客套话，不影响判定为有效
 
 输出格式：纯 JSON 对象，不要任何前导或尾随文字。"""
 
@@ -3017,11 +3030,15 @@ class AnthropicProvider(AIProvider):
             json_str = extract_first_json_object(result_text)
             result = json.loads(json_str)
 
-            is_valid = result.get("valid", True)
+            if not isinstance(result, dict) or "valid" not in result:
+                # 字段缺失不再默认 valid=True（原 fail-open），交给统一的失败路径记录
+                raise ValueError("评估结果缺少 valid 字段")
+            is_valid = result["valid"]
             if isinstance(is_valid, str):
                 # 网关/模型偶尔把布尔写成字符串，"false" 字符串本身是真值
                 is_valid = is_valid.strip().lower() not in ("false", "无效", "0")
-            logger.info(f"RAG 回答质量评估: valid={is_valid}")
+            is_valid = bool(is_valid)
+            logger.info(f"RAG 回答质量评估: valid={is_valid}, decided_by=llm")
 
             # valid=False 时降级
             return not is_valid

@@ -133,6 +133,52 @@ _SUBCALL_OUTPUT_CONTRACT = (
 )
 
 
+# ============================================================================
+# RAG 回答质量的规则预判（LLM 评估之前的低成本兜底）
+#
+# 背景（2026-12-10 13:41，trace_id=fd20928aa6f6）：回答开头就是"我无法确定……这只是推测，
+# 需要在你们的环境里核实……如果你能提供相关代码片段……"，LLM 评估却判 valid=True，
+# 没有转入代码排查。原因是评估提示词的"有效"条款过宽（给了排查建议/推测就算有价值信息）。
+#
+# 只认强信号，避免误伤：
+#   1. 开头结论句（前 80 字）就表示无法确定/不了解/无法判断；
+#   2. "推测/需在环境核实"与"请提供代码/配置/日志"同时出现。
+# 回答末尾的"如有疑问请联系"不属于任何一类，不会命中。
+# ============================================================================
+
+_ANSWER_HEAD_CHARS = 80
+
+_HEAD_UNCERTAIN_PATTERN = re.compile(
+    r"(我)?(无法|不能)(确定|确认|判断|回答)|我(并)?不(了解|清楚|确定)|没有(找到)?(它的|相关的?)?(公开)?资料"
+)
+_HEDGE_PATTERN = re.compile(
+    r"(只是|仅是|仅为|属于)推测|需要?(在你们的?|在现场|自行)?(环境)?(里|中)?(核实|确认|验证)"
+)
+_ASK_CODE_PATTERN = re.compile(
+    r"(如果|若)?你(们)?能?(提供|贴出|发)(一下)?(相关的?)?(代码|配置|日志)"
+)
+
+
+def detect_insufficient_answer(answer: str) -> Optional[str]:
+    """
+    规则预判 RAG 回答是否明显质量不足（应降级到代码排查）。
+
+    Args:
+        answer: AI 基于文档的回答全文
+
+    Returns:
+        命中的规则名（head_uncertain / hedge_and_ask_code）；未命中返回 None
+    """
+    text = (answer or "").strip()
+    if not text:
+        return None
+    if _HEAD_UNCERTAIN_PATTERN.search(text[:_ANSWER_HEAD_CHARS]):
+        return "head_uncertain"
+    if _HEDGE_PATTERN.search(text) and _ASK_CODE_PATTERN.search(text):
+        return "hedge_and_ask_code"
+    return None
+
+
 def _join_prefill(prefill: str, body: str) -> str:
     """
     把 assistant prefill 与模型返回正文拼成完整输出，并规避"双前缀"。

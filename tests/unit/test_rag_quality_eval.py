@@ -176,3 +176,66 @@ def test_quality_eval_handles_gateway_prefix():
 
     # 应该能解析出 valid=false 并降级
     assert result is True, "应该能从混杂文本中提取 JSON 并正确判定"
+
+
+# 现场回答原文（request_id=fd20928aa6f6，2026-12-10 13:41）：LLM 评估误判 valid=True
+_FIELD_UNCERTAIN_ANSWER = (
+    "我无法确定。我不了解'一张网'里 cvts 是什么组件，也没有它的公开资料。"
+    "从命名看，cvts 可能是一个文档转换服务，生成 doc 和 PDF 可能分别由它和 LibreOffice 完成，"
+    "但这只是推测，需要在你们的环境里核实。\n"
+    "建议：\n1. 在代码和配置里搜索 cvts、soffice、libreoffice 等关键字；\n"
+    "2. 查看开庭笔录回传相关服务的日志，确认转换调用链。\n"
+    "如果你能提供相关代码片段、配置或日志，我可以帮你判断具体由哪个组件完成转换。"
+)
+
+
+def test_quality_eval_uncertain_answer_falls_back_even_if_llm_says_valid():
+    """
+    防回归（fd20928aa6f6）：回答以"无法确定/只是推测/需在环境核实/请提供代码片段"为主，
+    即使 LLM 评估返回 valid=true，也必须判定为质量不足并降级。
+
+    红灯：修复前规则预判不存在、提示词漏判，返回 False。
+    """
+    provider = AnthropicProvider(
+        model="claude-sonnet-5-5",
+        api_key="test-key",
+        base_url="https://api.anthropic.com"
+    )
+
+    # 复现现场：LLM 评估误判为有效
+    with patch.object(provider, '_call_subcall', return_value='{"valid": true}'):
+        result = provider._should_fallback_to_operations(
+            user_question="开庭笔录回传到一张网，会生成doc文档和PDF文档。那么这个文档是由cvts和libreoffice完成完成转换吗？",
+            ai_answer=_FIELD_UNCERTAIN_ANSWER,
+            doc_count=1
+        )
+
+    assert result is True, "无法确定/推测/请提供代码类回答必须降级到代码排查"
+
+
+def test_quality_eval_complete_answer_with_contact_tail_not_misjudged():
+    """
+    防误伤：回答完整给出了方案，只在末尾附一句"如有疑问请联系"，不应被规则预判命中。
+    """
+    provider = AnthropicProvider(
+        model="claude-sonnet-5-5",
+        api_key="test-key",
+        base_url="https://api.anthropic.com"
+    )
+
+    complete_answer = (
+        "根据《庭审系统部署手册》，开庭笔录回传一张网时，doc 文档由笔录服务直接生成，"
+        "PDF 由转换服务调用 LibreOffice（soffice --headless --convert-to pdf）完成。\n"
+        "配置项位于 application.yml 的 convert.office.path，需指向 soffice 可执行文件。\n"
+        "验证方法：查看转换服务日志中的 convert success 记录。\n"
+        "如有疑问请联系实施负责人。"
+    )
+
+    with patch.object(provider, '_call_subcall', return_value='{"valid": true}'):
+        result = provider._should_fallback_to_operations(
+            user_question="开庭笔录回传一张网的 PDF 是谁转换的？",
+            ai_answer=complete_answer,
+            doc_count=1
+        )
+
+    assert result is False, "完整回答末尾附联系方式不应被判为质量不足"
