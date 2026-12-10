@@ -30,6 +30,7 @@ from ai_assistant.core.ai_provider import (
     wrap_user_data,
     parse_doc_index_list,
     log_subcall_degraded,
+    resolve_subcall_timeout,
     flatten_message_text,
     extract_first_json_object,
     ANSWER_PERSPECTIVE_PROMPT,
@@ -127,6 +128,8 @@ class OpenAIProvider(AIProvider):
         self.secondary_api_key: Optional[str] = None
         self.secondary_model: Optional[str] = None
         self.secondary_timeout: Optional[int] = None
+        # 子调用单次超时（与 AnthropicProvider 对齐，读 ai.secondary.subcall_timeout，代码默认兜底）
+        self.subcall_timeout: float = resolve_subcall_timeout(secondary_config)
 
         if secondary_config:
             sec_model = secondary_config.get("model")
@@ -153,7 +156,7 @@ class OpenAIProvider(AIProvider):
 
         logger.info(f"OpenAI Provider 初始化: {base_url}, 模型: {model}")
 
-    def _get_model_config(self, use_secondary: bool = False) -> Tuple[str, str, str, int]:
+    def _get_model_config(self, use_secondary: bool = False) -> Tuple[str, str, str, float]:
         """
         获取模型配置（用于子调用）
 
@@ -161,16 +164,17 @@ class OpenAIProvider(AIProvider):
             use_secondary: 是否使用二级模型
 
         Returns:
-            (base_url, api_key, model, timeout)
+            (base_url, api_key, model, timeout)；timeout 统一为子调用短超时 subcall_timeout，
+            不再沿用主/二级模型的长 timeout（本方法只服务子调用）
         """
         if use_secondary and self.secondary_model:
             return (
                 self.secondary_base_url,
                 self.secondary_api_key,
                 self.secondary_model,
-                self.secondary_timeout,
+                self.subcall_timeout,
             )
-        return self.base_url, self.api_key, self.model, self.timeout
+        return self.base_url, self.api_key, self.model, self.subcall_timeout
 
     def _send_with_context(
         self,
@@ -761,7 +765,7 @@ class OpenAIProvider(AIProvider):
                 f"{self.base_url}/v1/chat/completions",
                 json=payload,
                 headers=headers,
-                timeout=30,
+                timeout=self.subcall_timeout,
             )
             response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"].strip()

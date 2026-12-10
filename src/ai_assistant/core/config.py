@@ -60,6 +60,9 @@ class Config:
     ai_secondary_api_key: str = ""
     ai_secondary_model: str = ""
     ai_secondary_timeout: int = 0  # 0 表示继承主模型 timeout
+    # 子调用（关键词提取/文档过滤/质量评估/安全判定等）单次超时（秒）。
+    # config.yaml 被 gitignore，现场旧配置不配此键时也必须靠这个默认值生效。
+    ai_secondary_subcall_timeout: int = 20
 
     # 飞书文档配置
     feishu_docs_enabled: bool = False
@@ -241,6 +244,9 @@ class Config:
                 config.ai_secondary_api_key = secondary.get("api_key", config.ai_secondary_api_key)
                 config.ai_secondary_model = secondary.get("model", config.ai_secondary_model)
                 config.ai_secondary_timeout = secondary.get("timeout", config.ai_secondary_timeout)
+                config.ai_secondary_subcall_timeout = (
+                    secondary.get("subcall_timeout") or config.ai_secondary_subcall_timeout
+                )
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
             config.ai_multimodal = data["ai"].get("multimodal", config.ai_multimodal)

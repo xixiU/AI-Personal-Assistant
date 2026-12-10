@@ -144,6 +144,7 @@ class AIAssistant:
             "api_key": self.config.ai_secondary_api_key or None,
             "model": self.config.ai_secondary_model or None,
             "timeout": self.config.ai_secondary_timeout if self.config.ai_secondary_timeout > 0 else None,
+            "subcall_timeout": self.config.ai_secondary_subcall_timeout,
         }
 
         if provider_type == "anthropic":

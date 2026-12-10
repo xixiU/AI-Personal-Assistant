@@ -448,6 +448,31 @@ def log_subcall_degraded(subcall: str, reason: str, raw: str, query_preview: str
     )
 
 
+# 子调用（关键词提取/文档过滤/质量评估/安全判定等）单次超时默认值（秒）。
+# config.yaml 被 gitignore，现场旧配置没有 ai.secondary.subcall_timeout 时靠它生效。
+DEFAULT_SUBCALL_TIMEOUT = 20
+
+
+def resolve_subcall_timeout(secondary_config: Optional[Dict[str, Any]]) -> float:
+    """从二级模型配置字典取子调用超时，缺省/非法/非正数时回落到 DEFAULT_SUBCALL_TIMEOUT。"""
+    raw = (secondary_config or {}).get("subcall_timeout")
+    try:
+        value = float(raw) if raw is not None else 0.0
+    except (TypeError, ValueError):
+        value = 0.0
+    return value if value > 0 else float(DEFAULT_SUBCALL_TIMEOUT)
+
+
+def log_subcall_timing(subcall: str, model: str, elapsed_ms: int, ok: bool, error: str = "") -> None:
+    """
+    子调用耗时日志：只打元信息（subcall/实际模型/耗时/成败/异常类型），不打用户原文。
+
+    error 只应传异常类名（如 APITimeoutError），不要传 str(e)——上游报文可能回显用户提问。
+    """
+    status = "ok" if ok else f"failed({error or 'unknown'})"
+    logger.info(f"子调用耗时: subcall={subcall}, model={model}, elapsed_ms={elapsed_ms}, result={status}")
+
+
 # 图片占位文本：OpenAI 兼容网关背后的模型不保证支持视觉输入，直接塞
 # image_url 可能让整次请求 400（从"丢图但能回答"退化成"完全回不了"），
 # 因此纯文本通道不做视觉输入。但必须把"有一张图我读不到"告诉模型，否则它会

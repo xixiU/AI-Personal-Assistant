@@ -68,6 +68,7 @@ ai:
     api_key: ""            # 留空继承主模型 api_key
     model: ""              # 留空则所有调用走主模型（对旧配置零影响）
     timeout: 90            # 可选，留空继承主模型 timeout
+    subcall_timeout: 20    # 可选，子调用单次超时（秒），SDK 自动重试已关闭；不配默认 20
 
   timeout: 90  # 超时时间（秒），文档获取可能较慢，建议设置较大值
   multimodal: false

@@ -30,6 +30,8 @@ from ai_assistant.core.ai_provider import (
     build_doc_filter_messages,
     parse_doc_index_list,
     log_subcall_degraded,
+    log_subcall_timing,
+    resolve_subcall_timeout,
     wrap_user_data,
     detect_insufficient_answer,
     extract_first_json_object,
@@ -725,6 +727,8 @@ class AnthropicProvider(AIProvider):
         # 初始化二级模型
         self.secondary_client: Optional[anthropic.Anthropic] = None
         self.secondary_model: Optional[str] = None
+        # 子调用单次超时：与是否配了二级模型无关，主模型兜底的子调用同样受它约束
+        self.subcall_timeout: float = resolve_subcall_timeout(secondary_config)
 
         if secondary_config:
             sec_model = secondary_config.get("model")
@@ -942,23 +946,35 @@ class AnthropicProvider(AIProvider):
         use_client = self.client
         if model and self.secondary_model and model == self.secondary_model and self.secondary_client:
             use_client = self.secondary_client
+        use_model = model or self.model
 
-        response = use_client.messages.create(
-            model=model or self.model,
-            max_tokens=max_tokens,
-            messages=messages,
-            system=system_prompt,
-        )
-        if not response.content:
-            raise ValueError(f"API 返回空 content: subcall={subcall}")
+        # with_options 返回新 client 对象，不改共享的 self.client / self.secondary_client
+        # （Provider 是被线程池并发调用的单例）。子调用短超时 + 关闭 SDK 自动重试：
+        # SDK 默认重试 2 次，叠上长超时会让一次子调用最坏卡住数分钟。
+        call_client = use_client.with_options(timeout=self.subcall_timeout, max_retries=0)
 
-        # 过滤掉 ThinkingBlock，只保留 TextBlock
-        # Claude 5.5 启用 thinking 时，content 第一个元素可能是 ThinkingBlock
-        text_blocks = [block for block in response.content if hasattr(block, 'text')]
+        started = time.time()
+        try:
+            response = call_client.messages.create(
+                model=use_model,
+                max_tokens=max_tokens,
+                messages=messages,
+                system=system_prompt,
+            )
+            if not response.content:
+                raise ValueError(f"API 返回空 content: subcall={subcall}")
 
-        if not text_blocks:
-            raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
+            # 过滤掉 ThinkingBlock，只保留 TextBlock
+            # Claude 5.5 启用 thinking 时，content 第一个元素可能是 ThinkingBlock
+            text_blocks = [block for block in response.content if hasattr(block, 'text')]
 
+            if not text_blocks:
+                raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
+        except Exception as e:
+            log_subcall_timing(subcall, use_model, int((time.time() - started) * 1000), False, type(e).__name__)
+            raise
+
+        log_subcall_timing(subcall, use_model, int((time.time() - started) * 1000), True)
         return text_blocks[0].text
 
     def _call_relevance_subcall(
@@ -3455,7 +3471,7 @@ class AnthropicProvider(AIProvider):
         用 Claude 判断候选文档标题与 query 的相关性，返回 0-based 下标列表。
 
         prompt 结构见 build_doc_filter_messages：候选列表在前、用户查询用 XML 定界标签
-        包成"待匹配素材"、任务指令复述在后，再用 assistant prefill 强制从编号起手。
+        包成"待匹配素材"、任务指令复述在后，要求只输出编号，由 parse_doc_index_list 容错解析。
         否则模型会把用户查询当成提问，转而索要日志内容并拒绝给编号（真实故障，
         导致 RAG 退化成纯融合排序、注入一堆无关文档）。
 
