@@ -1216,7 +1216,8 @@ class AIProvider(ABC):
                     # 详情取原始回复：Provider 已把上游 message 写进回复文本
                     detail=metadata.get("error_detail") or reply,
                     provider=provider_name,
-                    model=str(model_name),
+                    # 回退后实际调用的模型（Provider 写入 model_used），缺省为主模型
+                    model=str(metadata.get("model_used") or model_name),
                     mode=str(metadata.get("mode", "unknown")),
                     session_id=session_id or "unknown",
                     source=source,

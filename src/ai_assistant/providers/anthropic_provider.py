@@ -716,7 +716,9 @@ class AnthropicProvider(AIProvider):
         self.feedback_manager = feedback_manager
 
         # 初始化 Anthropic 客户端
-        client_kwargs = {"api_key": api_key, "timeout": timeout}
+        # max_retries=0：SDK 默认自动重试 2 次，与 _call_with_retry 的业务重试叠加后
+        # 最坏要等 3×2×timeout；关掉后每条请求最多只多 1 次调用（由业务层控制）。
+        client_kwargs = {"api_key": api_key, "timeout": timeout, "max_retries": 0}
         if base_url:
             client_kwargs["base_url"] = base_url
             logger.info(f"使用自定义 base_url: {base_url}")
@@ -727,6 +729,8 @@ class AnthropicProvider(AIProvider):
         # 初始化二级模型
         self.secondary_client: Optional[anthropic.Anthropic] = None
         self.secondary_model: Optional[str] = None
+        # 二级模型做主回答回退时用的超时（复用主 client 时也要用二级自己的 timeout）
+        self.secondary_timeout: float = float(timeout)
         # 子调用单次超时：与是否配了二级模型无关，主模型兜底的子调用同样受它约束
         self.subcall_timeout: float = resolve_subcall_timeout(secondary_config)
 
@@ -738,6 +742,7 @@ class AnthropicProvider(AIProvider):
                 sec_base_url = secondary_config.get("base_url") or base_url
                 sec_api_key = secondary_config.get("api_key") or api_key
                 sec_timeout = secondary_config.get("timeout") or timeout
+                self.secondary_timeout = float(sec_timeout)
 
                 # 判断是否与主模型相同
                 if sec_provider == "anthropic" and sec_base_url == base_url:
@@ -747,7 +752,7 @@ class AnthropicProvider(AIProvider):
                     logger.info(f"二级模型复用主 client: model={sec_model}")
                 elif sec_provider == "anthropic":
                     # 单独实例化 Anthropic client
-                    sec_client_kwargs = {"api_key": sec_api_key, "timeout": sec_timeout}
+                    sec_client_kwargs = {"api_key": sec_api_key, "timeout": sec_timeout, "max_retries": 0}
                     if sec_base_url:
                         sec_client_kwargs["base_url"] = sec_base_url
                     self.secondary_client = anthropic.Anthropic(**sec_client_kwargs)
@@ -823,11 +828,70 @@ class AnthropicProvider(AIProvider):
         self.operations_enabled = enabled
         logger.info(f"运维工具已{'启用' if enabled else '禁用'}")
 
+    def _has_secondary(self) -> bool:
+        """是否配置了可用的二级模型（且与主模型不是同一个模型）。"""
+        return bool(
+            self.secondary_model
+            and self.secondary_client is not None
+            and self.secondary_model != self.model
+        )
+
+    def _call_secondary_fallback(
+        self,
+        mode: str,
+        primary_error: Exception,
+        api_kwargs: Dict[str, Any],
+    ) -> Any:
+        """
+        主回答失败后用二级模型重试 1 次（只调用一次，不级联）。
+
+        - 局部 client（with_options 返回新对象），不改 self.client / self.model；
+        - 只要二级这次失败（含 400：网关可能不支持二级模型的 tool 格式），
+          就抛回主模型的原错误，由调用方按原路径收口，不再继续重试；
+        - 回退只记日志，不发告警（告警统一由 call() 收口）。
+
+        Returns:
+            二级模型的 response
+
+        Raises:
+            primary_error: 二级模型也失败时
+        """
+        from ai_assistant.core.trace_context import get_trace_id
+
+        sec_model = str(self.secondary_model)
+        fallback_kwargs = {**api_kwargs, "model": sec_model}
+        sec_client = self.secondary_client.with_options(timeout=self.secondary_timeout, max_retries=0)
+        logger.warning(
+            f"{mode} 模式主模型失败，回退二级模型重试 1 次: request_id={get_trace_id()}, "
+            f"fallback_from={self.model}, fallback_to={sec_model}, error={type(primary_error).__name__}"
+        )
+        started = time.time()
+        try:
+            response = sec_client.messages.create(**fallback_kwargs)
+        except Exception as sec_error:
+            logger.error(
+                f"{mode} 模式二级模型回退也失败，以主模型原错误结束: request_id={get_trace_id()}, "
+                f"fallback_from={self.model}, fallback_to={sec_model}, "
+                f"secondary_error={type(sec_error).__name__}, "
+                f"elapsed_ms={int((time.time() - started) * 1000)}"
+            )
+            raise primary_error from sec_error
+        logger.info(
+            f"{mode} 模式二级模型回退成功: request_id={get_trace_id()}, "
+            f"fallback_from={self.model}, fallback_to={sec_model}, "
+            f"elapsed_ms={int((time.time() - started) * 1000)}"
+        )
+        return response
+
     def _call_with_retry(self, mode: str, doc_context: Optional[str] = None, _refusal_retried: bool = False, **api_kwargs):
         """
         带通用错误重试的 API 调用包装器
 
-        针对临时性错误（timeout、connection、5xx）重试 1 次，间隔 2 秒。
+        针对临时性错误（timeout、connection、5xx）重试 1 次：
+          - 配了二级模型：改用二级模型重试 1 次（主/二级互为回退）；
+          - 没配二级模型：间隔 2 秒后用主模型重试 1 次（原行为）。
+        二级模型这次若也失败（含 400），以主模型原错误结束，不级联。
+        SDK 自动重试已在 client 上关闭（max_retries=0），每条请求最多只多 1 次调用。
         针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次。
         不重试的错误：auth、quota、rate_limit、400 等。
 
@@ -839,11 +903,18 @@ class AnthropicProvider(AIProvider):
 
         Returns:
             (response, None) 成功时
-            (None, error_tuple) 失败时，error_tuple = (error_message, metadata_dict)
+            (None, error_tuple) 失败时，error_tuple = (error_message, metadata_dict)，
+            metadata 中 model_used 为最后实际调用的模型
         """
+        use_secondary = self._has_secondary()
+        last_error: Optional[Exception] = None
         for attempt in range(2):
             try:
-                response = self.client.messages.create(**api_kwargs)
+                if attempt == 1 and use_secondary and last_error is not None:
+                    # 第 2 次走二级模型；失败时抛回主模型原错误（见 _call_secondary_fallback）
+                    response = self._call_secondary_fallback(mode, last_error, api_kwargs)
+                else:
+                    response = self.client.messages.create(**api_kwargs)
 
                 # 检查 refusal 响应（输入过大或触发安全过滤）
                 if response.stop_reason == "refusal" and not _refusal_retried and doc_context:
@@ -879,31 +950,45 @@ class AnthropicProvider(AIProvider):
 
             except anthropic.APITimeoutError as e:
                 if attempt == 0:
-                    logger.warning(f"{mode} 模式 API 请求超时，2 秒后重试")
-                    time.sleep(2)
+                    last_error = e
+                    if not use_secondary:
+                        logger.warning(f"{mode} 模式 API 请求超时，2 秒后重试")
+                        time.sleep(2)
                     continue
                 logger.error(f"{mode} 模式 API 请求超时（重试后仍失败）")
                 return None, (
                     "⏱️ AI 服务响应超时，请稍后重试",
-                    {"mode": mode.lower(), "error": "timeout", "error_detail": f"APITimeoutError: {e}"}
+                    {
+                        "mode": mode.lower(), "error": "timeout",
+                        "error_detail": f"APITimeoutError: {e}",
+                        "model_used": self._retry_model_used(use_secondary),
+                    }
                 )
 
             except anthropic.APIConnectionError as e:
                 if attempt == 0:
-                    logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {e}")
-                    time.sleep(2)
+                    last_error = e
+                    if not use_secondary:
+                        logger.warning(f"{mode} 模式 API 连接失败，2 秒后重试: {e}")
+                        time.sleep(2)
                     continue
                 logger.error(f"{mode} 模式 API 连接失败（重试后仍失败）: {e}")
                 return None, (
                     "🔌 AI 服务连接失败，请检查网络或稍后重试",
-                    {"mode": mode.lower(), "error": "connection", "error_detail": f"APIConnectionError: {e}"}
+                    {
+                        "mode": mode.lower(), "error": "connection",
+                        "error_detail": f"APIConnectionError: {e}",
+                        "model_used": self._retry_model_used(use_secondary),
+                    }
                 )
 
             except anthropic.APIStatusError as e:
                 # 5xx 错误可重试
                 if e.status_code >= 500 and attempt == 0:
-                    logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
-                    time.sleep(2)
+                    last_error = e
+                    if not use_secondary:
+                        logger.warning(f"{mode} 模式 API 服务端错误 {e.status_code}，2 秒后重试")
+                        time.sleep(2)
                     continue
 
                 # 5xx 重试后仍失败，或其他状态码错误（不重试）
@@ -912,6 +997,10 @@ class AnthropicProvider(AIProvider):
 
                 # 其他错误不重试，直接向上抛出让调用方处理
                 raise
+
+    def _retry_model_used(self, use_secondary: bool) -> str:
+        """重试后仍失败时最后实际调用的模型（用于日志/告警的 model 字段）。"""
+        return str(self.secondary_model) if use_secondary else str(self.model)
 
     def _call_subcall(
         self,
@@ -942,21 +1031,70 @@ class AnthropicProvider(AIProvider):
         Raises:
             Exception: 调用失败时向上抛出，由各子调用自行降级
         """
-        # 选择使用哪个 client
+        # 选择使用哪个 client（局部变量，不改 self.client / self.model）
         use_client = self.client
-        if model and self.secondary_model and model == self.secondary_model and self.secondary_client:
+        on_secondary = bool(
+            model and self.secondary_model and model == self.secondary_model and self.secondary_client
+        )
+        if on_secondary:
             use_client = self.secondary_client
         use_model = model or self.model
 
+        try:
+            return self._subcall_once(
+                use_client, use_model, self.subcall_timeout,
+                system_prompt, messages, max_tokens, subcall,
+            )
+        except Exception as e:
+            # 本来就走主模型（没配二级）不重试；二级失败且属于可回退类别时用主模型重试一次
+            if not on_secondary or use_model == self.model or not self._is_fallback_worthy(e):
+                raise
+            from ai_assistant.core.trace_context import get_trace_id
+            logger.warning(
+                f"子调用二级模型失败，回退主模型重试 1 次: request_id={get_trace_id()}, "
+                f"subcall={subcall}, fallback_from={use_model}, fallback_to={self.model}, "
+                f"error={type(e).__name__}"
+            )
+            return self._subcall_once(
+                self.client, self.model, float(self.timeout),
+                system_prompt, messages, max_tokens, subcall,
+            )
+
+    @staticmethod
+    def _is_fallback_worthy(error: Exception) -> bool:
+        """超时、连接错误、5xx、空返回（ValueError）才值得换模型重试；4xx 等配置类错误不重试。"""
+        if isinstance(error, ValueError):
+            return True
+        try:
+            if isinstance(error, (anthropic.APITimeoutError, anthropic.APIConnectionError)):
+                return True
+            if isinstance(error, anthropic.APIStatusError):
+                return getattr(error, "status_code", 0) >= 500
+        except TypeError:
+            # 桩环境下异常属性可能不是类，按不可回退处理
+            return False
+        return False
+
+    def _subcall_once(
+        self,
+        client: Any,
+        model: str,
+        timeout: float,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        max_tokens: int,
+        subcall: str,
+    ) -> str:
+        """单次子调用：局部 client（with_options 返回新对象）+ 关闭 SDK 自动重试 + 耗时日志。"""
         # with_options 返回新 client 对象，不改共享的 self.client / self.secondary_client
-        # （Provider 是被线程池并发调用的单例）。子调用短超时 + 关闭 SDK 自动重试：
+        # （Provider 是被线程池并发调用的单例）。关闭 SDK 自动重试：
         # SDK 默认重试 2 次，叠上长超时会让一次子调用最坏卡住数分钟。
-        call_client = use_client.with_options(timeout=self.subcall_timeout, max_retries=0)
+        call_client = client.with_options(timeout=timeout, max_retries=0)
 
         started = time.time()
         try:
             response = call_client.messages.create(
-                model=use_model,
+                model=model,
                 max_tokens=max_tokens,
                 messages=messages,
                 system=system_prompt,
@@ -971,10 +1109,10 @@ class AnthropicProvider(AIProvider):
             if not text_blocks:
                 raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
         except Exception as e:
-            log_subcall_timing(subcall, use_model, int((time.time() - started) * 1000), False, type(e).__name__)
+            log_subcall_timing(subcall, model, int((time.time() - started) * 1000), False, type(e).__name__)
             raise
 
-        log_subcall_timing(subcall, use_model, int((time.time() - started) * 1000), True)
+        log_subcall_timing(subcall, model, int((time.time() - started) * 1000), True)
         return text_blocks[0].text
 
     def _call_relevance_subcall(
