@@ -237,7 +237,7 @@ def wrap_user_data(text: str, tag: str = USER_DATA_TAG) -> str:
     return f"<{tag}>\n{safe}\n</{tag}>"
 
 
-def extract_first_json_object(text: str) -> str:
+def extract_first_json_object(text: str) -> Optional[str]:
     """
     从混杂文本中提取第一个完整的 JSON 对象字符串。
 
@@ -249,7 +249,8 @@ def extract_first_json_object(text: str) -> str:
         text: AI 原始输出文本
 
     Returns:
-        第一个完整 JSON 对象的字符串；找不到时返回去除代码块标记后的原文
+        第一个完整 JSON 对象的字符串；找不到时返回去除代码块标记后的原文；
+        截断且补全失败时返回 None（调用方须走失败路径，不得静默放行）
     """
     raw = (text or "").strip()
     if not raw:
@@ -316,9 +317,13 @@ def extract_first_json_object(text: str) -> str:
     return _close_truncated_json(raw[start:], stack, in_string, escaped)
 
 
+# 截断补全第二轮丢残片的迭代上限（兜底防死循环；正常 JSON 子调用输出远少于此层级/字段数）
+_MAX_TRIM_ROUNDS = 256
+
+
 def _close_truncated_json(
     fragment: str, stack: List[str], in_string: bool, escaped: bool
-) -> str:
+) -> Optional[str]:
     """
     为被 max_tokens 截断的 JSON 片段补足结构，使其可被 json.loads 解析
 
@@ -331,7 +336,7 @@ def _close_truncated_json(
         escaped: 扫描结束时是否处于反斜杠转义态
 
     Returns:
-        补足后的 JSON 文本；栈为空时原样返回
+        补足后的 JSON 文本；栈为空时原样返回；补全失败返回 None
     """
     if not stack:
         return fragment
@@ -361,17 +366,30 @@ def _close_truncated_json(
 
     # 第二轮：截断点落在残缺的键值对里（如 '"reason": '），
     # 从后往前逐个丢弃分隔处之后的内容，保住前面已完整的字段。
+    # 防死循环（复现见 tests/unit/test_close_truncated_json_no_hang.py）：
+    # cut 指向 '{'/'[' 时保留 body[:cut+1]，若不收缩搜索窗口，下一轮 rfind 会命中同一位置。
+    # 因此：搜索窗口 limit 每轮严格左移；body 未严格变短即退出；另设迭代上限兜底。
     body = text
-    while True:
-        cut = max(body.rfind(","), body.rfind("["), body.rfind("{"))
+    limit = len(body)
+    for _ in range(_MAX_TRIM_ROUNDS):
+        window = body[:limit]
+        cut = max(window.rfind(","), window.rfind("["), window.rfind("{"))
         if cut <= 0:
             break
-        body = body[:cut] if body[cut] == "," else body[:cut + 1]
+        new_body = body[:cut] if body[cut] == "," else body[:cut + 1]
+        limit = cut  # 下一轮只在 cut 之前的更短前缀里找
+        if len(new_body) >= len(body) and body[cut] == ",":
+            break
+        body = new_body
         ok = _try(body.rstrip().rstrip(",") + closing)
         if ok:
             return ok
 
-    return text + closing
+    logger.warning(
+        f"截断 JSON 补全失败，交由调用方失败路径处理: "
+        f"{summarize_text(fragment, label='fragment')}"
+    )
+    return None
 
 
 # 纯编号行：只含数字与分隔符（半角/全角逗号、顿号、空格、分号），如 "1,2" "1、2 3"。
