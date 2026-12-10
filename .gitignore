@@ -25,3 +25,4 @@ data
 
 # 忽略docs/share
 docs/share
+pytest_output.txt
