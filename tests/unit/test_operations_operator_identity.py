@@ -329,3 +329,28 @@ class TestNoIdentityFallbackToHistory:
 
         assert not _was_denied(result)
         assert _passed_auth(result)
+
+
+# ==================== 4. 运维 system prompt 承重短语 ====================
+
+
+def test_ops_system_prompt_keeps_tool_rules_and_readonly_constraint():
+    """
+    精简提示词时防止删掉安全/工具约束。只绑指令句独有措辞，不绑工具说明示例。
+    """
+    provider = _provider_with_ops()
+    result = _run_ops(provider, [_msg("user", "查状态", _identity_meta(WHITELISTED_USER, "oc_x"))])
+    assert _passed_auth(result)
+
+    system = provider.client.messages.create.call_args.kwargs["system"]
+    system = system if isinstance(system, str) else str(system)
+
+    for phrase in (
+        "本助手仅提供【只读查询】能力",
+        "不执行重启/停止/启动/部署/改配置等任何变更",
+        "禁止用完全相同的参数重复调用同一工具",
+        "每次调用都必须显式传 machine_name",
+        "禁止用 get_app_status(app_name=端口号)",
+        "必须依据上面列出的『部署路径』来区分",
+    ):
+        assert phrase in system, ascii(phrase)

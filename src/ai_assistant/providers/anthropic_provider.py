@@ -2422,7 +2422,7 @@ class AnthropicProvider(AIProvider):
                 system_parts.append("")
 
         system_parts.extend([
-            "可用工具（所有工具都需要 machine_name 参数指定目标机器）：",
+            "可用工具（每次调用都必须显式传 machine_name，使用上面列出的机器名称或别名；不会从上一次调用继承，漏传会直接报错）：",
             "- get_app_status(machine_name, app_name) - 查看应用运行状态",
             "- get_app_version(machine_name, source, jar_path/log_path/version_file/api_url) - 查看应用版本/分支",
             "  · Java 应用查版本/分支/commit 一律用 source='jar' 调这个工具，不要自己拼 MANIFEST 路径；"
@@ -2430,7 +2430,7 @@ class AnthropicProvider(AIProvider):
             "读不到才回退 MANIFEST.MF。除用户明确指定外，不要传 jar_file_path。",
             "- get_jar_info(machine_name, jar_path) - 分析 Java 应用 jar 包（获取 MANIFEST、Maven 信息、Git 版本）",
             "- get_process_info(machine_name, pid/app_name) - 查看进程详情（CPU、内存、端口、线程数）",
-            "- get_port_info(machine_name, port) - 按端口号查询监听进程（PID、命令行、工作目录），判断端口是否有服务在运行时必须用它",
+            "- get_port_info(machine_name, port) - 按端口号查询监听进程（PID、命令行、工作目录）",
             "- get_system_metrics(machine_name) - 查看系统资源（CPU、内存、磁盘、负载）",
             "- get_logs(machine_name, log_path, lines, grep_pattern) - 查看应用日志",
             "  · grep_pattern 按扩展正则（grep -E）解析，可直接用 | 和 ()，"
@@ -2438,31 +2438,19 @@ class AnthropicProvider(AIProvider):
             "  · 返回 matched=false 表示命令执行成功、只是日志里确实没有匹配内容，"
             "这是确定结论。不要用同一模式重试，应换关键词、放宽模式或增大 lines。",
             "",
-            "本助手仅提供【只读查询】能力，不提供重启/停止/启动等任何有副作用的操作。"
-            "如果用户要求重启、停止、启动、部署、修改配置等写操作，请礼貌说明本助手只支持查询，"
-            "相关变更请运维同事手动执行。",
+            "本助手仅提供【只读查询】能力，只能查询配置中定义的机器和应用，"
+            "不执行重启/停止/启动/部署/改配置等任何变更。用户要求此类写操作时，"
+            "礼貌说明只支持查询，相关变更请运维同事手动执行。",
             "",
             "工具使用规则：",
-            "1. **machine_name 参数**：每次调用都必须显式传，使用上面列出的机器名称或别名。"
-            "不会从上一次调用继承，漏传会直接报错。",
-            "2. **自然语言理解**：用户说'研发环境'时，使用别名映射到对应的机器名",
-            "3. **错误处理**：如果工具返回 success=false，查看 error 字段了解原因。"
+            "1. 用户用自然语言指代机器（如'研发环境'）时，按别名映射到对应机器名",
+            "2. 工具返回 success=false 时查看 error 字段。"
             "禁止用完全相同的参数重复调用同一工具——参数不变结果一定不变。"
             "要么改参数、换工具，要么向用户说明查不到并给出已掌握的结论。",
-            "4. **只读约束**：只能查询配置中定义的机器和应用，不得尝试执行任何变更类命令",
             "",
             f"当前用户：{operator_info}",
             "",
-            "工作流程：",
-            "1. 理解用户的查询需求（查看状态、版本、日志、端口、资源等）",
-            "2. 使用合适的只读工具收集信息",
-            "3. 给出清晰的结论和建议",
-            "",
-            "回复格式要求：",
-            "- 使用中文回答",
-            "- 查询时明确说明目标（哪台机器、哪个应用）",
-            "- 查询完成后给出清晰的结果摘要（状态、资源使用、版本信息等）",
-            "- 如果工具调用失败，解释可能的原因（机器不存在、连接失败等）",
+            "回复要求：使用中文回答，说明查询目标（哪台机器、哪个应用），给出清晰的结果摘要；工具失败时解释可能原因。",
         ])
 
         system_prompt = "\n".join(system_parts)
