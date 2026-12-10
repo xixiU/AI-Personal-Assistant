@@ -335,6 +335,10 @@ class OpenAIProvider(AIProvider):
                         available = ", ".join(sorted(LOG_TOOL_NAMES))
                         tool_result = {"error": f"未知工具: {name}，可用工具: {available}"}
                     else:
+                        # 进度上报只带工具名（已过白名单校验），不带 tool_input（用户案号/单号等敏感关键词）；
+                        # 与 call 同线程同步执行，可读到 progress_context 的 contextvar
+                        from ai_assistant.core.progress_context import report_progress
+                        report_progress("tool", name)
                         tool_result = log_tools.execute(name, tool_input)
                     result_str = json.dumps(tool_result, ensure_ascii=False)
                     result_chars += len(result_str)

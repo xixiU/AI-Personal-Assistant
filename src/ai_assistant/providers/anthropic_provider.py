@@ -2084,6 +2084,9 @@ class AnthropicProvider(AIProvider):
                     # 并行执行多个只读查询
                     names = ", ".join(t.name for t in tool_uses)
                     logger.info(f"并行执行 {len(tool_uses)} 个只读工具: {names}")
+                    # 进度上报在主线程提交线程池之前进行（线程池不继承 contextvar），只带工具名
+                    from ai_assistant.core.progress_context import report_progress
+                    report_progress("tool", names)
                     import concurrent.futures
                     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(tool_uses), 5)) as executor:
                         futures = {}
@@ -2155,6 +2158,9 @@ class AnthropicProvider(AIProvider):
                             logger.info(f"执行工具: {tool_name}({tool_input})")
 
                         try:
+                            # 进度上报只带工具名，不带 tool_input（日志工具参数含用户案号/单号等敏感关键词）
+                            from ai_assistant.core.progress_context import report_progress
+                            report_progress("tool", tool_name)
                             tool_start = time.time()
                             result = self._execute_tool(tool_name, tool_input, log_tools=log_tools, doc_tools=doc_tools)
                             tool_elapsed = int((time.time() - tool_start) * 1000)
@@ -2715,6 +2721,9 @@ class AnthropicProvider(AIProvider):
                     logger.info(f"执行运维工具: {tool_name}({tool_input})")
 
                     try:
+                        # 进度上报只带工具名，不带 tool_input
+                        from ai_assistant.core.progress_context import report_progress
+                        report_progress("tool", tool_name)
                         result = self._execute_operations_tool(tool_name, tool_input, chat_id=chat_id)
                         result_str = json.dumps(result, ensure_ascii=False)
 

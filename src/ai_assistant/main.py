@@ -876,6 +876,18 @@ class AIAssistant:
                     # 自动注册失败不影响正常问答流程（降级处理）
                     logger.error(f"飞书用户自动注册失败（不影响回复）: {e}", exc_info=True)
 
+            # 进度卡片：先回复一张“处理中”卡片（失败为 None，回退原流程），
+            # 工具循环中按阶段 PATCH 更新，最终回复也 PATCH 到这张卡片上。
+            # 回调经 contextvar 传入：call 与工具循环在本线程同步执行，可读到；
+            # 必须在 finally 里 reset，防止线程池复用线程时串到下一个请求。
+            from ai_assistant.core.progress_context import set_progress_callback, reset_progress_callback
+            progress_message_id = self._send_feishu_progress_card(adapter, message_id)
+            progress_token = None
+            if progress_message_id:
+                progress_token = set_progress_callback(
+                    self._make_feishu_progress_callback(adapter, progress_message_id)
+                )
+
             # 调用 AI 生成回复
             ai_start = time_mod.time()
             record_id = None
@@ -903,6 +915,22 @@ class AIAssistant:
                 self.pending_retry_queue.append((time_mod.time(), event_data))
                 # 先给用户回复提示
                 reply = "📚 文档索引正在更新中，请稍后（约1-2分钟）再试或等待我稍后回复，或者您可以先问我通用技术问题。"
+            except Exception as exc:
+                # 其他异常仍交由外层处理。进度卡片直接改成与外层一致的错误提示，
+                # 且仅在 PATCH 成功时打标记让外层跳过文本提示（避免“失败卡片 + 错误文本”两条）；
+                # PATCH 失败不打标记，外层照常补发文本，保证用户至少收到一条提示。
+                if progress_message_id and self._patch_feishu_progress(
+                    adapter, progress_message_id,
+                    "抱歉，处理您的消息时遇到错误，请稍后重试。", status="⚠️ 处理失败",
+                ):
+                    try:
+                        exc._feishu_user_notified = True
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if progress_token is not None:
+                    reset_progress_callback(progress_token)
 
             ai_duration = time_mod.time() - ai_start
 
@@ -918,7 +946,10 @@ class AIAssistant:
 
             # 通过适配器发送回复（使用 message_id 回复具体消息）
             send_start = time_mod.time()
-            self._send_feishu_reply(adapter, message_id, session_id, reply, record_id, ai_duration, metadata)
+            self._send_feishu_reply(
+                adapter, message_id, session_id, reply, record_id, ai_duration, metadata,
+                progress_message_id=progress_message_id,
+            )
             send_duration = time_mod.time() - send_start
 
             # 计算资源使用
@@ -948,11 +979,13 @@ class AIAssistant:
                                    .get("message", {})
                                    .get("chat_id"))
                         if message_id and chat_id and hasattr(adapter, '_send_text_reply'):
-                            adapter._send_text_reply(
-                                chat_id,
-                                message_id,
-                                "抱歉，处理您的消息时遇到错误，请稍后重试。"
-                            )
+                            # 进度卡片已改成错误提示时不再补发文本（见调用 call 处的 except），表情照常清除
+                            if not getattr(e, "_feishu_user_notified", False):
+                                adapter._send_text_reply(
+                                    chat_id,
+                                    message_id,
+                                    "抱歉，处理您的消息时遇到错误，请稍后重试。"
+                                )
                             # 清除"思考中"表情
                             if hasattr(adapter, 'delete_reaction'):
                                 try:
@@ -2111,9 +2144,13 @@ class AIAssistant:
         record_id: Optional[str] = None,
         elapsed_time: Optional[float] = None,
         metadata: Optional[dict] = None,
+        progress_message_id: Optional[str] = None,
     ):
         """
         通过飞书适配器发送回复（使用消息卡片样式，支持 Markdown，带反馈按钮）
+
+        progress_message_id 非空时优先 PATCH 替换该进度卡片（record 映射用进度卡片 ID），
+        PATCH 失败回退为 reply 新消息；为空时行为与原实现一致。
 
         这是飞书 webhook 的真实回复路径。发送带反馈按钮的卡片后，将新消息 ID
         与本次对话历史的 record_id 建立映射，供后续反馈按钮点击时反查。
@@ -2152,7 +2189,15 @@ class AIAssistant:
                 doc_count=doc_count,
                 mode=mode,
             )
-            success, new_message_id = FeishuMessageBuilder.send(adapter.base_url, token, message_id, payload)
+            success, new_message_id = False, None
+            if progress_message_id:
+                if FeishuMessageBuilder.patch(adapter.base_url, token, progress_message_id, payload):
+                    # 替换成功：最终回复就是进度卡片这条消息，后续映射沿用其 ID
+                    success, new_message_id = True, progress_message_id
+                else:
+                    logger.warning("进度卡片 PATCH 失败，回退为 reply 新消息")
+            if not success:
+                success, new_message_id = FeishuMessageBuilder.send(adapter.base_url, token, message_id, payload)
 
             # 发送成功且有 record_id 时，缓存 新消息ID → record_id 映射
             if success and new_message_id and record_id:
@@ -2171,6 +2216,59 @@ class AIAssistant:
                     logger.warning(f"更新历史记录 message_id 失败（不影响回复）: {e}")
         except Exception as e:
             logger.error(f"Error sending feishu reply: {e}")
+
+    def _send_feishu_progress_card(self, adapter, message_id: str) -> Optional[str]:
+        """回复一张“处理中”进度卡片，返回其 message_id；失败返回 None（调用方回退原流程）"""
+        from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+        try:
+            token = adapter.get_tenant_access_token()
+            payload = FeishuMessageBuilder.progress_card("🤔 正在思考，请稍候…")
+            success, progress_message_id = FeishuMessageBuilder.send(
+                adapter.base_url, token, message_id, payload, timeout=5
+            )
+            if success and progress_message_id:
+                return progress_message_id
+        except Exception as e:
+            logger.warning(f"发送进度卡片失败（回退为直接回复）: {e}")
+        return None
+
+    def _patch_feishu_progress(self, adapter, progress_message_id: str, stage_text: str, status: str = "⏳ 处理中") -> bool:
+        """把进度卡片更新为指定阶段文本；任何异常只记日志，不影响主回答"""
+        from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+        try:
+            token = adapter.get_tenant_access_token()
+            payload = FeishuMessageBuilder.progress_card(stage_text, status=status)
+            # 短超时：回调在工具循环线程里同步执行，不能拖慢主回答
+            return FeishuMessageBuilder.patch(adapter.base_url, token, progress_message_id, payload, timeout=3)
+        except Exception as e:
+            logger.warning(f"更新进度卡片失败（不影响回复）: {e}")
+            return False
+
+    def _make_feishu_progress_callback(self, adapter, progress_message_id: str):
+        """
+        构造进度回调（节流：同一阶段不重复刷新，两次刷新间隔 >= 2 秒）
+
+        回调由工具循环在 call 所在线程同步调用（并行分支也在提交线程池前上报），
+        不存在并发调用，state 无需加锁。detail 只含工具名，不含工具参数。
+        """
+        import time as _time
+        min_interval = 2.0
+        state = {"last_ts": 0.0, "last_detail": None, "step": 0}
+
+        def _callback(stage: str, detail: str) -> None:
+            state["step"] += 1
+            now = _time.time()
+            if detail == state["last_detail"] or now - state["last_ts"] < min_interval:
+                return
+            state["last_ts"] = now
+            state["last_detail"] = detail
+            if stage == "tool":
+                text = f"🔍 正在排查…（第 {state['step']} 步：调用 {detail}）"
+            else:
+                text = f"⏳ 处理中…（{detail or stage}）"
+            self._patch_feishu_progress(adapter, progress_message_id, text)
+
+        return _callback
 
     def _load_config(self, config_path: str) -> Config:
         """加载配置文件"""

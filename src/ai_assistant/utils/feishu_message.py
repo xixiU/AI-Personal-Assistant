@@ -105,6 +105,8 @@ class FeishuMessageBuilder:
             "config": {
                 "wide_screen_mode": True,
                 "enable_forward": True,
+                # 允许后续通过 PATCH 更新卡片内容（进度卡片 -> 最终回复）
+                "update_multi": True,
             },
             "header": {
                 "template": self._template,
@@ -371,3 +373,70 @@ class FeishuMessageBuilder:
         except Exception as e:
             logger.error(f"Error sending feishu reply: {e}")
             return False, None
+
+    @staticmethod
+    def patch(
+        base_url: str,
+        token: str,
+        message_id: str,
+        payload: dict,
+        timeout: int = 10,
+    ) -> bool:
+        """
+        更新已发送的消息卡片（PATCH 接口）
+
+        - 仅支持 interactive 卡片，且原卡片 config 必须带 update_multi=True（build_card 已统一加上）
+        - 请求体只有 content（即 payload['content'] 的卡片 JSON 字符串），不带 msg_type
+
+        Args:
+            base_url: 飞书 API 地址
+            token: tenant_access_token
+            message_id: 要更新的卡片消息 ID（reply 接口返回的新 message_id）
+            payload: 由 build_card / ai_reply_card / progress_card 生成的 payload
+            timeout: 请求超时
+
+        Returns:
+            是否更新成功
+        """
+        if payload.get("msg_type") != "interactive":
+            logger.error(f"PATCH 仅支持卡片消息，msg_type={payload.get('msg_type')}")
+            return False
+
+        url = f"{base_url}/open-apis/im/v1/messages/{message_id}"
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+        }
+
+        try:
+            response = requests.patch(url, headers=headers, json={"content": payload.get("content")}, timeout=timeout)
+            # 不先 raise_for_status：飞书业务错误（如未开启 update_multi）也可能是 4xx，需读出 code/msg 排查
+            try:
+                result = response.json()
+            except ValueError:
+                logger.error(f"Failed to patch card {message_id}: http={response.status_code}")
+                return False
+
+            if result.get("code") == 0:
+                logger.info(f"Card patched successfully: message_id={message_id}")
+                return True
+            logger.error(f"Failed to patch card {message_id}: code={result.get('code')}, msg={result.get('msg')}")
+            return False
+        except Exception as e:
+            logger.error(f"Error patching feishu card: {e}")
+            return False
+
+    @classmethod
+    def progress_card(cls, stage_text: str, title: str = "🤖 AI 助手回复", status: str = "⏳ 处理中") -> dict:
+        """
+        构建“处理中”进度卡片（经 build_card，自带 update_multi，可被后续 PATCH 替换为最终回复）
+
+        Args:
+            stage_text: 当前阶段描述（只放工具名等非敏感信息，不放用户输入/工具参数）
+            title: 卡片标题（与最终回复卡片一致，替换时标题不跳变）
+        """
+        builder = cls(title=title, template="wathet")
+        builder.add_markdown(stage_text)
+        # status 默认“处理中”，失败时由调用方传“处理失败”，避免错误提示下方还显示处理中
+        builder.add_note(f"{status} | 更新时间: {datetime.now().strftime('%H:%M:%S')}")
+        return builder.build_card()
