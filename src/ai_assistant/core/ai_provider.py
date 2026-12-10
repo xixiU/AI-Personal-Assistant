@@ -1,10 +1,13 @@
+import contextvars
 import json
 import re
+import threading
 import time
 from abc import ABC, abstractmethod
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, TypeVar
 from loguru import logger
 from ai_assistant.core.models import Content, Message
 from ai_assistant.utils.log_summary import summarize_text
@@ -876,6 +879,58 @@ def _try_parse_keyword_json(candidate: str) -> Optional[KeywordExtractionResult]
 
 
 
+# ============================================================================
+# 前置子调用并行池
+#
+# call() 在主回答之前有三路互不依赖的前置工作：安全判定、近期历史关联、文档检索链
+# （关键词提取→检索→标题过滤）。三者串行时前置约 12-16s，并行后取最慢一路。
+#
+# ⚠️ 必须用独立的、有上限的池，禁止提交到 main.py 的 self.executor：那个池的线程
+# 正在执行 call() 并阻塞等待这里的结果，往同一个池提交会线程饥饿死锁。
+# 本池任务内部不得再向本池提交并等待（同理会饥饿）。池满时任务排队，只变慢不死锁。
+# 每个请求最多占 3 个线程；上限按默认并发 5 个请求 × 3 路留余量。
+#
+# 每路任务都用 contextvars.copy_context().run 提交：trace_id 存在 ContextVar 里，
+# 线程池不会自动继承，漏掉会让子线程日志 trace_id 变成 "-"，无法按请求串联排查。
+# 每路必须各自 copy 一份：同一个 Context 不能被多个线程同时 run。
+# ============================================================================
+
+_PRECALL_MAX_WORKERS = 16
+_precall_executor: Optional[ThreadPoolExecutor] = None
+_precall_executor_lock = threading.Lock()
+
+_T = TypeVar("_T")
+
+
+def _get_precall_executor() -> ThreadPoolExecutor:
+    """懒加载前置子调用线程池（进程级单例，线程安全）。"""
+    global _precall_executor
+    if _precall_executor is None:
+        with _precall_executor_lock:
+            if _precall_executor is None:
+                _precall_executor = ThreadPoolExecutor(
+                    max_workers=_PRECALL_MAX_WORKERS,
+                    thread_name_prefix="precall",
+                )
+    return _precall_executor
+
+
+def submit_precall(fn: Callable[..., _T], *args: Any, **kwargs: Any) -> "Future[_T]":
+    """
+    把前置子调用提交到独立池，并继承当前线程的 contextvars（trace_id）。
+
+    Args:
+        fn: 要执行的函数
+        *args: 位置参数
+        **kwargs: 关键字参数
+
+    Returns:
+        Future
+    """
+    ctx = contextvars.copy_context()
+    return _get_precall_executor().submit(ctx.run, fn, *args, **kwargs)
+
+
 def inject_history_turns(
     messages: List[Message], turns: List[Dict[str, str]]
 ) -> Tuple[List[Message], bool]:
@@ -951,6 +1006,10 @@ class AIProvider(ABC):
         - 若文档索引正在更新，DocIndexingInProgressError 向上抛出（由调用方处理重试）
         - 否则将 doc_context 传给子类的 _send_with_context 实现
 
+        call() 不直接调用本方法，而是把它拆成两半：_get_doc_context 与安全判定、
+        历史关联并行预取，汇合后再调 _send_with_context。两边语义必须保持一致；
+        子类覆盖了本方法时 call() 会退回调用本方法。
+
         Args:
             messages: 消息列表（包含上下文）
             session_id: 会话 ID，用于维持多用户对话上下文
@@ -985,6 +1044,115 @@ class AIProvider(ABC):
             if msg.role == "user":
                 return "".join(c.data for c in msg.content if c.type == "text")
         return ""
+
+    def _run_guard_check(
+        self, last_user_text: str, session_id: Optional[str], source: str
+    ) -> Optional[PromptSafetyResult]:
+        """
+        前置并行任务之一：提示词安全判定。命中返回判定结果，放行返回 None。
+
+        异常由 call() 汇合处按 fail-open 处理（放行）。
+        """
+        from ai_assistant.utils.prompt_guard import guard_check
+        return guard_check(self, last_user_text, session_id=session_id or "unknown", source=source)
+
+    def _resolve_recent_history(
+        self,
+        last_user_text: str,
+        user_id: str,
+        session_id: Optional[str],
+        source: str,
+        message_id: Optional[str],
+        context_key: str,
+    ) -> Tuple[List[Dict[str, str]], str]:
+        """
+        前置并行任务之一：近期历史关联（查候选 + AI 判定相关性）。
+
+        查询同一用户+同一会话最近 N 分钟的历史，AI 判定是否相关，相关则返回待注入轮次。
+        本次请求的候选/判定结果只放局部变量并通过返回值交回：provider 是单例，
+        被线程池并发调用，禁止写 self。任何异常都按"无关联"处理（fail-open）。
+
+        Returns:
+            (relevant_turns, relevant_history_label)；无关联时为 ([], "")
+        """
+        relevant_turns: List[Dict[str, str]] = []
+        relevant_history_label = ""
+        if not self._recent_history_relevance:
+            return relevant_turns, relevant_history_label
+        try:
+            from ai_assistant.core.recent_history_relevance import RecentHistoryRelevance
+
+            # 查询候选历史（排除当前消息、排除引用链已重建的记录）
+            candidates = self._recent_history_relevance.get_recent_candidates(
+                user_id=user_id,
+                session_id=session_id,
+                source=source,
+                current_message_id=message_id,  # 避免当前消息出现在候选里
+                exclude_context_key=context_key if context_key else None,  # 去重引用链
+            )
+
+            # 候选非空时才发判定子调用
+            if candidates:
+                # 格式化候选为提示词文本（带编号）
+                candidates_text = RecentHistoryRelevance.format_candidates_for_prompt(candidates)
+
+                # 构造判定子调用的 messages
+                relevance_messages = [
+                    {
+                        "role": "user",
+                        "content": (
+                            f"用户近期历史（最近 {self._recent_history_relevance.time_window_minutes} 分钟）：\n"
+                            f"{candidates_text}\n\n"
+                            f"{wrap_user_data(last_user_text)}\n\n"
+                            f"以上 <{USER_DATA_TAG}> 内是用户本次提问。"
+                            "判断本次提问是否与上述历史记录相关。\n"
+                            "相关性标准：\n"
+                            "1. 追问或深入同一话题（如历史问了部署步骤，本次问具体配置项）\n"
+                            "2. 关联同一系统/功能/错误（如历史问了 A 接口报错，本次继续排查该错误）\n"
+                            "3. 明确的指代或延续（如「刚才那个问题」「这个报错」等）\n"
+                            "判断要求：宁缺勿滥，拿不准就判无关（误关联会把无关话题带进回答）。\n"
+                            "只输出 JSON，格式：{\"related\": [相关历史的编号]}，无相关时输出 {\"related\": []}。"
+                        ),
+                    },
+                ]
+
+                relevance_system_prompt = (
+                    "你是历史关联判定器。根据用户的近期历史和本次提问，判断是否相关。"
+                    + _SUBCALL_OUTPUT_CONTRACT
+                )
+
+                # 发判定子调用（fail-open，任何异常都当无关联）
+                try:
+                    relevance_response = self._call_relevance_subcall(
+                        system_prompt=relevance_system_prompt,
+                        messages=relevance_messages,
+                        model=getattr(self, 'secondary_model', None),
+                    )
+
+                    # 剥离代码块后解析
+                    json_str = extract_first_json_object(relevance_response)
+
+                    # 解析相关历史编号
+                    relevant_indices = RecentHistoryRelevance.parse_relevant_indices(
+                        json_str or relevance_response, max_index=len(candidates)
+                    )
+
+                    # 注入相关历史到上下文
+                    if relevant_indices:
+                        relevant_turns, relevant_history_label = RecentHistoryRelevance.inject_relevant_history(
+                            candidates=candidates,
+                            relevant_indices=relevant_indices,
+                            max_inject_chars=self._recent_history_relevance.max_inject_chars,
+                        )
+                    logger.info(
+                        f"近期历史关联: 候选 {len(candidates)} 条，判定相关 {len(relevant_indices)} 条，"
+                        f"注入 {len(relevant_turns)} 轮"
+                    )
+                except Exception as e:
+                    logger.warning(f"近期历史关联判定异常（fail-open）: {e}", exc_info=True)
+        except Exception as e:
+            logger.warning(f"近期历史关联查询异常（fail-open）: {e}", exc_info=True)
+        return relevant_turns, relevant_history_label
 
     @abstractmethod
     def _send_with_context(
@@ -1047,19 +1215,47 @@ class AIProvider(ABC):
         _msg_summary = "; ".join(m.summary() for m in messages)
         logger.info(f"调用 AI: provider={provider_name}, model={model_name}, messages=[{_msg_summary}]")
 
+        # 前置三路并行（安全判定 / 近期历史关联 / 文档检索链），在主回答之前汇合。
+        # 三者无数据依赖：安全判定只决定放行/拒绝；历史关联只影响注入的历史轮次；
+        # 文档检索只读最后一条 user 文本（历史轮次插在它之前，不改变它）。
+        # 三路都提交到独立的 precall 池（见 submit_precall 注释，禁止用 main.py 的 executor）。
+        #
         # 输入侧提示词攻击防护：这是 feishu/wechat/web 三个来源的唯一公共入口。
-        # 在调用大模型之前，用 AI 自主判断输入是否为"越狱/指令覆盖""窃取账号密码密钥"
-        # 等恶意输入（而非关键词枚举，避免误伤"忘记刚才聊的""如何改密码"等正常提问）。
-        # 命中则拒绝响应、跳过后续 AI 调用，并通过 alert_webhook 上报告警（异步、不阻塞）。
+        # 用 AI 自主判断输入是否为"越狱/指令覆盖""窃取账号密码密钥"等恶意输入
+        # （而非关键词枚举，避免误伤"忘记刚才聊的""如何改密码"等正常提问）。
+        # 命中则拒绝响应、丢弃另外两路结果、不发主回答，并通过 alert_webhook 上报告警。
         last_user_text = self._extract_last_user_text(messages)
+        start = time.time()
+
+        # 子类（或实例级替换）覆盖了 send_message（模板方法）时，文档检索由它自己负责，
+        # 这里不预取，主回答仍走 send_message，保持覆盖语义不变。
+        # 未覆盖时等价于 send_message 拆成两半：_get_doc_context（并行预取）+ _send_with_context。
+        uses_template = getattr(self.send_message, "__func__", None) is AIProvider.send_message
+
+        guard_future = submit_precall(self._run_guard_check, last_user_text, session_id, source)
+        history_future: Optional["Future[Tuple[List[Dict[str, str]], str]]"] = None
+        # 近期历史关联：仅对飞书/web 等带用户身份的来源生效（微信无 user_id，不走）
+        if self._recent_history_relevance and source in ("feishu", "web") and user_id:
+            history_future = submit_precall(
+                self._resolve_recent_history,
+                last_user_text, user_id, session_id, source, message_id, context_key,
+            )
+        doc_future: Optional["Future[str]"] = (
+            submit_precall(self._get_doc_context, messages) if uses_template else None
+        )
+
+        # 汇合 1：安全判定（异常 fail-open，与原串行实现一致）
         try:
-            from ai_assistant.utils.prompt_guard import guard_check
-            guard_hit = guard_check(self, last_user_text, session_id=session_id or "unknown", source=source)
+            guard_hit = guard_future.result()
         except Exception as e:
             logger.warning(f"提示词防护检测异常（放行本次请求）: {e}")
             guard_hit = None
 
         if guard_hit is not None:
+            # 丢弃另外两路：未开始的取消，已在跑的不等待、结果（含异常）一律不读
+            for pending in (history_future, doc_future):
+                if pending is not None:
+                    pending.cancel()
             from ai_assistant.utils.prompt_guard import REFUSAL_MESSAGE
             reply = REFUSAL_MESSAGE
             metadata = {"mode": "blocked", "block_type": guard_hit.attack_type}
@@ -1082,85 +1278,19 @@ class AIProvider(ABC):
                     logger.warning(f"保存拦截记录失败: {e}")
             return reply, record_id, metadata
 
-        # 近期历史关联：仅对飞书/web 等带用户身份的来源生效
-        # 查询同一用户+同一会话最近 N 分钟的历史，AI 判定是否相关，相关则注入上下文
-        # 本次请求的候选/判定结果只放局部变量：provider 是单例，被线程池并发调用
+        # 汇合 2：近期历史关联（任何异常按"无关联"处理）
         relevant_turns: List[Dict[str, str]] = []
         relevant_history_label = ""
-        if self._recent_history_relevance and source in ("feishu", "web") and user_id:
+        if history_future is not None:
             try:
-                from ai_assistant.core.recent_history_relevance import RecentHistoryRelevance
-
-                # 查询候选历史（排除当前消息、排除引用链已重建的记录）
-                candidates = self._recent_history_relevance.get_recent_candidates(
-                    user_id=user_id,
-                    session_id=session_id,
-                    source=source,
-                    current_message_id=message_id,  # 避免当前消息出现在候选里
-                    exclude_context_key=context_key if context_key else None,  # 去重引用链
-                )
-
-                # 候选非空时才发判定子调用
-                if candidates:
-                    # 格式化候选为提示词文本（带编号）
-                    candidates_text = RecentHistoryRelevance.format_candidates_for_prompt(candidates)
-
-                    # 构造判定子调用的 messages
-                    relevance_messages = [
-                        {
-                            "role": "user",
-                            "content": (
-                                f"用户近期历史（最近 {self._recent_history_relevance.time_window_minutes} 分钟）：\n"
-                                f"{candidates_text}\n\n"
-                                f"{wrap_user_data(last_user_text)}\n\n"
-                                f"以上 <{USER_DATA_TAG}> 内是用户本次提问。"
-                                "判断本次提问是否与上述历史记录相关。\n"
-                                "相关性标准：\n"
-                                "1. 追问或深入同一话题（如历史问了部署步骤，本次问具体配置项）\n"
-                                "2. 关联同一系统/功能/错误（如历史问了 A 接口报错，本次继续排查该错误）\n"
-                                "3. 明确的指代或延续（如「刚才那个问题」「这个报错」等）\n"
-                                "判断要求：宁缺勿滥，拿不准就判无关（误关联会把无关话题带进回答）。\n"
-                                "只输出 JSON，格式：{\"related\": [相关历史的编号]}，无相关时输出 {\"related\": []}。"
-                            ),
-                        },
-                    ]
-
-                    relevance_system_prompt = (
-                        "你是历史关联判定器。根据用户的近期历史和本次提问，判断是否相关。"
-                        + _SUBCALL_OUTPUT_CONTRACT
-                    )
-
-                    # 发判定子调用（fail-open，任何异常都当无关联）
-                    try:
-                        relevance_response = self._call_relevance_subcall(
-                            system_prompt=relevance_system_prompt,
-                            messages=relevance_messages,
-                            model=getattr(self, 'secondary_model', None),
-                        )
-
-                        # 剥离代码块后解析
-                        json_str = extract_first_json_object(relevance_response)
-
-                        # 解析相关历史编号
-                        relevant_indices = RecentHistoryRelevance.parse_relevant_indices(
-                            json_str or relevance_response, max_index=len(candidates)
-                        )
-
-                        # 注入相关历史到上下文
-                        if relevant_indices:
-                            relevant_turns, relevant_history_label = RecentHistoryRelevance.inject_relevant_history(
-                                candidates=candidates,
-                                relevant_indices=relevant_indices,
-                                max_inject_chars=self._recent_history_relevance.max_inject_chars,
-                            )
-                        logger.info(
-                            f"近期历史关联: 候选 {len(candidates)} 条，判定相关 {len(relevant_indices)} 条，"
-                            f"注入 {len(relevant_turns)} 轮"
-                        )
-                    except Exception as e:
-                        logger.warning(f"近期历史关联判定异常（fail-open）: {e}", exc_info=True)
+                relevant_turns, relevant_history_label = history_future.result()
             except Exception as e:
                 logger.warning(f"近期历史关联查询异常（fail-open）: {e}", exc_info=True)
+                relevant_turns, relevant_history_label = [], ""
+
+        # 汇合 3：文档检索。DocIndexingInProgressError 必须原样上抛（main.py 依赖它做延迟重试），
+        # 其他异常已在 _get_doc_context 内降级为空文档，这里不再吞。
+        doc_context = doc_future.result() if doc_future is not None else ""
 
         # 注入相关历史：作为独立的 user/assistant 轮次插在最后一条 user 消息之前。
         # 不拼进当前消息文本：模式判定（/运维、斜杠指令等）看的是当前消息开头。
@@ -1171,8 +1301,11 @@ class AIProvider(ABC):
             if not injected:
                 relevant_history_label = ""  # 没注入成功就不标注，避免误导用户
 
-        start = time.time()
-        result = self.send_message(messages, session_id=session_id)
+        if uses_template:
+            result = self._send_with_context(messages, doc_context, session_id)
+        else:
+            result = self.send_message(messages, session_id=session_id)
+        # 耗时口径：从前置三路并行开始到主回答结束（原口径是文档检索 + 主回答）
         duration = time.time() - start
 
         # 兼容旧返回值（纯字符串）和新返回值（元组）
