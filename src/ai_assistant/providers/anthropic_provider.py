@@ -2937,9 +2937,9 @@ class AnthropicProvider(AIProvider):
 
         # 截取回答头尾片段降低评估延迟（完整回答可能数千字）
         answer_snippet = ai_answer
-        if len(ai_answer) > 1000:
+        if len(ai_answer) > 2000:
             # 取前 400 字 + 后 400 字，中间用省略号连接
-            answer_snippet = ai_answer[:400] + "\n...(中间省略)...\n" + ai_answer[-400:]
+            answer_snippet = ai_answer[:500] + "\n...(中间省略)...\n" + ai_answer[-500:]
 
         # 使用 wrap_user_data 定界，防止回答内容被当作指令
         system_prompt = """你是回答质量评估专家。判断 AI 回答是否有效解决了用户问题。
