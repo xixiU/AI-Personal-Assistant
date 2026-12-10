@@ -52,9 +52,10 @@ def test_quality_eval_handles_thinking_block():
         base_url="https://api.anthropic.com"
     )
     provider.client = MagicMock()
-    # prefill '{"valid":' 被模型接着写；首块是思考块
+    provider.client.with_options.return_value = provider.client  # _subcall_once 经 with_options 取局部 client
+    # 首块是思考块（无 .text），第二块才是判定 JSON
     provider.client.messages.create = MagicMock(
-        return_value=MockResponse([MockThinkingBlock(), MockTextBlock(" false}")])
+        return_value=MockResponse([MockThinkingBlock(), MockTextBlock('{"valid": false}')])
     )
 
     result = provider._should_fallback_to_operations(
@@ -91,6 +92,7 @@ def test_call_subcall_no_temperature_param():
         return mock_response
 
     provider.client = MagicMock()
+    provider.client.with_options.return_value = provider.client  # _subcall_once 经 with_options 取局部 client
     provider.client.messages.create = capture_create
 
     # 触发子调用
@@ -98,7 +100,6 @@ def test_call_subcall_no_temperature_param():
         system_prompt="test",
         messages=[{"role": "user", "content": "test"}],
         max_tokens=100,
-        prefill="",
         subcall="test_subcall"
     )
 

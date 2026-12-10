@@ -60,7 +60,7 @@ else:
 print("\n=== 测试 4: 通过飞书 open_id 查询 ===")
 user = user_mgr.get_user_by_feishu_open_id('ou_test12345678')
 if user:
-    print(f"[OK] 找到用户: username={user['username']}, name={user['name']}")
+    print(f"[OK] 找到用户: username={user['username']}, display_name={user['display_name']}")
 else:
     print("[FAIL] 未找到用户")
 
@@ -110,6 +110,7 @@ print(f"[OK] 密码唯一性: {pwd1 != pwd2}")
 
 print("\n=== 所有测试通过! ===")
 
-# 清理测试数据库
+# 清理测试数据库（先释放连接，否则 Windows 下文件被占用无法删除）
+db.close()
 os.remove(test_db_path)
 print(f"\n清理测试数据库: {test_db_path}")

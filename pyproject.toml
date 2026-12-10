@@ -35,3 +35,7 @@ cpu = [
 gpu = [
     "onnxruntime-gpu>=1.15.0,<1.18.0",  # GPU 版本，兼容旧 glibc (manylinux_2_17)
 ]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

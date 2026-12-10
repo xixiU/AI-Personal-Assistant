@@ -4,9 +4,9 @@
 根因：第二轮丢残片时 cut 指向 '{' / '[' 会保留 body[:cut+1]，body 不变短，
 下一轮 rfind 命中同一位置；退出条件 cut<=0 只在括号位于下标 0 时成立 → 线程永久挂起。
 
-复现：
-    PYTHONPATH=src timeout 5 python -c "from ai_assistant.core.ai_provider import _join_prefill as j, \
-    extract_first_json_object as e; print(e(j('{\"valid\":', '```json\n{\"valid\": fal')))"
+复现（输入是原 prefill 拼接后的字面量；prefill 已移除，直接喂拼接结果）：
+    PYTHONPATH=src timeout 5 python -c "from ai_assistant.core.ai_provider import \
+    extract_first_json_object as e; print(e('{\"valid\":```json\n{\"valid\": fal'))"
     exit=124 即死循环。
 
 在子进程中执行并带超时，红灯表现为超时而非 collection error，且不会挂死 CI。
@@ -19,8 +19,8 @@ import sys
 _SRC = str(pathlib.Path(__file__).resolve().parents[2] / "src")
 
 _CODE = (
-    "from ai_assistant.core.ai_provider import _join_prefill as j, extract_first_json_object as e\n"
-    "e(j('{\"valid\":', '```json\\n{\"valid\": fal'))\n"
+    "from ai_assistant.core.ai_provider import extract_first_json_object as e\n"
+    "e('{\"valid\":```json\\n{\"valid\": fal')\n"
 )
 
 

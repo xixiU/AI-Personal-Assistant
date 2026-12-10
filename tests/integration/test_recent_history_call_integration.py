@@ -39,8 +39,8 @@ class FakeProvider(AIProvider):
     def check_health(self):
         return True
 
-    def _call_relevance_subcall(self, system_prompt, messages, prefill):
-        self.subcall_args.append({"system_prompt": system_prompt, "messages": messages, "prefill": prefill})
+    def _call_relevance_subcall(self, system_prompt, messages, model=None):
+        self.subcall_args.append({"system_prompt": system_prompt, "messages": messages, "model": model})
         return self.relevance_reply
 
 
@@ -132,16 +132,16 @@ def test_anthropic_relevance_subcall_args():
         provider = AnthropicProvider.__new__(AnthropicProvider)
         with patch.object(AnthropicProvider, "_call_subcall", autospec=True, return_value='{"related": [1]}') as sub:
             out = provider._call_relevance_subcall(system_prompt="sys", messages=[{"role": "user", "content": "x"}],
-                                                   prefill='{"related":')
+                                                   model="m2")
         assert out == '{"related": [1]}'
         kwargs = sub.call_args.kwargs
         assert kwargs["subcall"] == "recent_history_relevance"
         assert kwargs["max_tokens"] > 0
-        assert kwargs["prefill"] == '{"related":'
+        assert kwargs["model"] == "m2"
 
 
-def test_openai_relevance_subcall_drops_prefill_and_joins():
-    """OpenAI 兼容接口不发 prefill，返回值拼回 prefill 后能被解析"""
+def test_openai_relevance_subcall_sends_system_first():
+    """OpenAI 兼容接口：system prompt 作为首条 system 消息，返回值能被解析"""
     from ai_assistant.core.recent_history_relevance import RecentHistoryRelevance
     from ai_assistant.providers.openai_provider import OpenAIProvider
 
@@ -149,13 +149,14 @@ def test_openai_relevance_subcall_drops_prefill_and_joins():
     provider.api_key = "k"
     provider.model = "m"
     provider.base_url = "http://gateway.local"
+    provider.secondary_model = None
+    provider.subcall_timeout = 10
     resp = Mock()
     resp.json.return_value = {"choices": [{"message": {"content": '{"related": [2]}'}}]}
     with patch("ai_assistant.providers.openai_provider.requests.post", return_value=resp) as post:
         out = provider._call_relevance_subcall(
             system_prompt="sys",
-            messages=[{"role": "user", "content": "x"}, {"role": "assistant", "content": '{"related":'}],
-            prefill='{"related":',
+            messages=[{"role": "user", "content": "x"}],
         )
     sent = post.call_args.kwargs["json"]["messages"]
     assert [m["role"] for m in sent] == ["system", "user"]

@@ -3,6 +3,9 @@ import pytest
 import sys
 from unittest.mock import Mock, patch, MagicMock
 
+# feishu_doc_manager → hybrid_search 依赖 jieba，本机未装时跳过
+pytest.importorskip("jieba")
+
 # Mock anthropic 模块（避免导入错误）
 sys.modules['anthropic'] = MagicMock()
 

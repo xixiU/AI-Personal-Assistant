@@ -60,7 +60,7 @@ def test_feishu_auto_register():
         assert user is not None, "应该能查询到用户"
         assert user['username'] == username, "用户名应该匹配"
         assert user['feishu_open_id'] == feishu_open_id, "飞书 open_id 应该匹配"
-        assert user['name'] == feishu_user_name, "显示名称应该匹配"
+        assert user['display_name'] == feishu_user_name, "显示名称应该匹配"
         assert user['role'] == 'user', "角色应该是普通用户"
         print(f"[OK] 用户信息验证通过: {user['username']}")
 

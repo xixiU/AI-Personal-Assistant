@@ -52,8 +52,7 @@ P1-B【[:-2] 能裁出必然再次 400 的畸形体】
 === 回归关注点（改动 anthropic_provider.py 诊断/容错逻辑时务必保证）===
 1. `is_tool_format_400` 必须认得现场那条不含 `tool_result` 的真实文案，
    否则 400 兜底会再次变成死代码
-2. `audit_api_messages` 默认（expects_prefill=False）必须坚持"末条为 user"；
-   只有 AI 子调用的 prefill 路径才放宽，且放宽的仅限"角色"这一点
+2. `audit_api_messages` 必须坚持"末条为 user"（子调用 prefill 已移除，不再有放宽路径）
 3. 裁剪重试必须有预算上限，不能一路裁到空列表再烧满 600s 超时
 4. 上游 request id 必须留下，那是找网关方对账的唯一凭据
 5. 诊断日志只打结构骨架，不得打用户消息原文 / 工具结果全文
@@ -242,7 +241,7 @@ class TestLiveRound3Body:
         """合法的工具循环列表必须返回空问题清单"""
         from ai_assistant.providers.anthropic_provider import audit_api_messages
 
-        issues = audit_api_messages(_live_round3_messages(), expects_prefill=False)
+        issues = audit_api_messages(_live_round3_messages())
         assert issues == [], (
             f"重建的第 3 轮请求体被判为非法，排查结论需要重新评估: {issues}"
         )

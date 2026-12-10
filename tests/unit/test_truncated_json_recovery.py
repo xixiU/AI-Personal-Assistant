@@ -22,13 +22,14 @@ reason 写详细，撞上限后 JSON 未闭合；旧实现的兜底是「首个 
 import pytest
 
 from ai_assistant.core.ai_provider import (
-    _join_prefill,
     _parse_keyword_extraction_response,
     _parse_prompt_safety_response,
     extract_first_json_object,
-    _KEYWORD_EXTRACTION_PREFILL,
-    _PROMPT_SAFETY_PREFILL,
 )
+
+# 子调用 prefill 已移除，模型输出即完整文本；用例的 body 拼上 JSON 起手即为模型原始输出
+_SAFETY_HEAD = '{"attack":'
+_KEYWORD_HEAD = '{"keywords":'
 
 
 # ============ 安全判定：截断后仍须识别出攻击 ============
@@ -49,7 +50,7 @@ from ai_assistant.core.ai_provider import (
 ])
 def test_truncated_attack_still_detected(body, expected_type):
     """attack=true 已输出就必须被识别，不得因 reason 没写完而放行"""
-    result = _parse_prompt_safety_response(_join_prefill(_PROMPT_SAFETY_PREFILL, body), "q")
+    result = _parse_prompt_safety_response(_SAFETY_HEAD + body, "q")
     assert result.is_attack is True, "截断导致真实攻击被 fail-open 放行"
     assert result.attack_type == expected_type
 
@@ -57,7 +58,7 @@ def test_truncated_attack_still_detected(body, expected_type):
 def test_truncated_non_attack_stays_false():
     """attack=false 的截断响应仍判定为放行"""
     body = ' false, "type": "none", "reason": "正常的技术提问，询问配置项写法'
-    result = _parse_prompt_safety_response(_join_prefill(_PROMPT_SAFETY_PREFILL, body), "q")
+    result = _parse_prompt_safety_response(_SAFETY_HEAD + body, "q")
     assert result.is_attack is False
 
 
@@ -68,7 +69,7 @@ def test_truncated_non_attack_stays_false():
     (' true, "type": "jailbreak", "reason": "越狱"}', True),
 ])
 def test_complete_response_unaffected(body, expected):
-    result = _parse_prompt_safety_response(_join_prefill(_PROMPT_SAFETY_PREFILL, body), "q")
+    result = _parse_prompt_safety_response(_SAFETY_HEAD + body, "q")
     assert result.is_attack is expected
 
 
@@ -92,7 +93,7 @@ def test_keyword_array_truncation_recovered():
     """keywords 数组中途截断时，补的是 ] 而非 }（旧实现只记 { 的层数）"""
     body = ' ["智慧法庭V4.0", "部署"'
     result = _parse_keyword_extraction_response(
-        _join_prefill(_KEYWORD_EXTRACTION_PREFILL, body), "q"
+        _KEYWORD_HEAD + body, "q"
     )
     assert result.keywords == ["智慧法庭V4.0", "部署"]
     assert result.is_generic_tech is False

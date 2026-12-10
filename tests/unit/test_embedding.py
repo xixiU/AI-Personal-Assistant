@@ -9,6 +9,13 @@
 import sys
 import os
 
+import pytest
+
+# Embedding / ChromaDB 链路依赖，本机未装时跳过
+pytest.importorskip("transformers")
+pytest.importorskip("jieba")
+pytest.importorskip("chromadb")
+
 # 获取项目根目录（从 tests/unit/ 向上两级）
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 sys.path.insert(0, os.path.join(PROJECT_ROOT, 'src'))

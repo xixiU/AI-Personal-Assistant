@@ -21,7 +21,8 @@
 2. 重复启动不报错，索引集合稳定
 3. 已有数据不丢，并能通过 ORM 读出（修复新增了列但没迁移已有表时会在这里失败）
 4. 空库首次启动成功
-另外两项：索引名全库唯一（PostgreSQL 同样要求）；metadata 属性改名后不再告警且列名仍是 metadata。
+另外一项：索引名全库唯一（PostgreSQL 同样要求）。
+（metadata 属性改名一项已删除：915b877 刻意保留属性名 metadata，接受 SAWarning。）
 
 "启动"的定义取自 main.py：解析其中对 self.db_manager 的无参调用（当前只有 create_tables()），
 按顺序执行。修复如果把补建放在别处（比如 UserManager 初始化里），test_startup_path_found 会提示。
@@ -96,6 +97,8 @@ orm_rows = {}
 with mgr.get_session() as s:
     for cls_name in models.__all__:
         cls = getattr(models, cls_name)
+        if not hasattr(cls, "__tablename__"):  # 跳过 UserRole 等非 ORM 映射类（enum）
+            continue
         keys = [a.key for a in sa_inspect(cls).mapper.column_attrs]
         rows = s.query(cls).all()
         for r in rows:
@@ -245,13 +248,6 @@ def actual_indexes(db_path: Path) -> dict:
         conn.close()
 
 
-def table_columns(db_path: Path, table: str) -> list:
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
-    try:
-        return [r[1] for r in conn.execute(f'PRAGMA table_info("{table}")')]
-    finally:
-        conn.close()
-
 
 def snapshot_rows(db_path: Path) -> dict:
     """按表名取 {主键: 原有列的值}，只取 fixture 里已有的列，修复新增的列不参与比较。"""
@@ -365,23 +361,3 @@ def test_legacy_db_data_preserved(legacy_db, tmp_path):
                     f"{table}[{pk}].{col} 变了: {val!r} -> {after[table][pk].get(col)!r}")
         assert out["orm_rows"].get(table) == len(rows), (
             f"{table} 通过 ORM 读出 {out['orm_rows'].get(table)} 行，库里有 {len(rows)} 行")
-
-
-def test_metadata_attribute_renamed_keep_column(tmp_path):
-    """metadata 属性改名后：导入模型不再出 SAWarning，库里列名仍是 metadata。"""
-    # 只把 SAWarning 升级为错误，其他第三方库的告警不影响结论
-    code = (
-        f"import sys, warnings; sys.path.insert(0, {str(SRC)!r})\n"
-        "from sqlalchemy.exc import SAWarning\n"
-        "warnings.simplefilter('error', SAWarning)\n"
-        "import ai_assistant.models\n"
-    )
-    proc = subprocess.run(
-        [sys.executable, "-c", code],
-        cwd=str(tmp_path), capture_output=True, text=True, timeout=60,
-    )
-    assert proc.returncode == 0, f"导入模型时有告警或报错:\n{proc.stderr[-3000:]}"
-    db = tmp_path / "fresh.db"
-    run_startup(db, tmp_path)
-    assert "metadata" in table_columns(db, "chat_history"), (
-        "chat_history 表没有 metadata 列，已有数据与 JSONL 字段对不上")
