@@ -238,7 +238,7 @@ def _iter_blocks(msg: Any) -> List[Dict[str, Any]]:
     return [b for b in content if isinstance(b, dict)]
 
 
-def audit_api_messages(api_messages: Any, *, expects_prefill: bool = False) -> List[str]:
+def audit_api_messages(api_messages: Any) -> List[str]:
     """
     发请求前自检 messages 结构，返回"会被上游以 400 拒绝"的问题清单。
 
@@ -259,29 +259,8 @@ def audit_api_messages(api_messages: Any, *, expects_prefill: bool = False) -> L
     audit_api_messages_advisory 里，只打日志不参与决策 —— 混在一起会让
     与工具格式无关的 400 稳定误触发裁剪，详见那个函数的 docstring。
 
-    === 为什么 expects_prefill 必须显式传，且默认 False ===
-    本项目有两类消息列表，对"末条角色"的要求正好相反：
-      1. 工具循环（Agentic / Operations）：必须以 user 结尾。末条是 assistant
-         意味着拼装逻辑漏了 tool_result，是真实畸形体。
-      2. AI 子调用（关键词提取 / 标题过滤 / 安全判定，见 core/ai_provider.py
-         的 build_*_messages）：**故意**以 `{"role":"assistant", "content": PREFILL}`
-         结尾，用 assistant prefill 钉死输出格式。
-    若不区分，把本函数接到子调用路径上会稳定产生一条假的
-    "末条消息 role='assistant'"。这不只是脏日志——调用方的裁剪条件是
-    `(tool_format_hit or post_issues)`，一个假阳性就足以触发
-    `api_messages[:-2]`，把本来正常的 prefill 请求剪坏。
-    所以这里用**显式入参 + 默认 False**：工具循环保持最严，
-    只有明确知道自己在走 prefill 路径的调用方才放宽，
-    不会因为"默认宽松"让真实畸形体悄悄漏过去。
-
-    注意：即使 expects_prefill=True，"末条 assistant 里带 tool_use"仍会被
-    下面的配对检查抓出来（报"后面没有任何消息，缺少 tool_result"），
-    所以放宽的只是"角色"这一点，不是整条尾部约束。
-
     Args:
         api_messages: 传给 client.messages.create(messages=...) 的那个列表
-        expects_prefill: 该列表是否刻意以 assistant prefill 结尾。
-                         工具循环传 False（默认），子调用路径传 True。
 
     Returns:
         问题描述列表（中文，带 msg 下标）。空列表表示未发现结构问题。
@@ -298,7 +277,7 @@ def audit_api_messages(api_messages: Any, *, expects_prefill: bool = False) -> L
             issues.append(f"首条消息 role={first_role!r}，Anthropic 要求首条必须是 user")
 
         last_role = api_messages[-1].get("role") if isinstance(api_messages[-1], dict) else None
-        if last_role != "user" and not (expects_prefill and last_role == "assistant"):
+        if last_role != "user":
             issues.append(f"末条消息 role={last_role!r}，请求必须以 user 消息结尾")
 
         prev_role = None
@@ -533,19 +512,12 @@ def log_api_status_error(
 
     Args:
         mode: 调用模式标识，当前接线的三处为 agentic / operations / rag。
-              若要接到 AI 子调用（关键词提取 / 标题过滤 / 安全判定）路径上，
-              必须同时自己算好 audit_issues 并传
-              `audit_api_messages(msgs, expects_prefill=True)`：
-              那三条路径刻意以 assistant prefill 结尾，用默认的严格自检会
-              稳定产生一条假的"末条消息 role='assistant'"（详见
-              audit_api_messages 的 docstring）。
         round_num: 工具循环轮次（非循环模式传 0）
         error: anthropic.APIStatusError 实例
         api_messages: 本次发出的 messages
         base_url: 客户端 base_url（用于区分官方端点和兼容网关）
         model: 模型名
-        audit_issues: 已算好的自检结果；为 None 时按【工具循环】的严格规则
-                      现场重算（即 expects_prefill=False）
+        audit_issues: 已算好的自检结果；为 None 时现场重算
     """
     status = getattr(error, "status_code", "?")
     message = getattr(error, "message", None) or str(error)

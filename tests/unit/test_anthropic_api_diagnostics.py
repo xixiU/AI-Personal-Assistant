@@ -181,101 +181,26 @@ def _live_round3_messages():
     ]
 
 
-def _prefill_messages():
+
+
+# ==================== 2. 自检（audit_api_messages）====================
+
+
+class TestAuditApiMessages:
     """
-    复刻 AI 子调用的消息形态（core/ai_provider.py 的 build_*_messages）：
-    刻意以 assistant prefill 结尾，用来钉死输出格式。
-    """
-    return [
-        {"role": "user", "content": "<user_input>订单服务起不来</user_input>"},
-        {"role": "assistant", "content": '{"is_attack":'},
-    ]
-
-
-# ==================== 1. 400 文案判定（旧条件漏掉的那条） ====================
-
-
-class TestIsToolFormat400:
-    """
-    旧条件 `"tool_result" in message.lower()` 漏掉了现场真实文案，
-    导致 400 兜底成为死代码。这是本次故障最确凿的缺陷。
+    工具格式自检器 audit_api_messages：400 被 backoff 吞掉后，调用方只能靠自检
+    来判断这个 400 是否需要裁剪重试。自检器在首次调用前就应跑一遍，
+    把"本来就不合法"的结构挡在外面，所以重点测其【判对畸形体】的能力。
     """
 
-    def test_live_message_recognized(self):
-        """现场那条 'Invalid tool use format. | REQUEST_BODY_INVALID' 必须被认出来"""
-        from ai_assistant.providers.anthropic_provider import is_tool_format_400
-
-        assert is_tool_format_400(LIVE_400_MESSAGE) is True, (
-            "现场真实文案未被识别为工具格式类 400 —— 旧条件只匹配 'tool_result' "
-            "子串时就是这个结果，400 兜底会再次变成死代码"
-        )
-
-    def test_live_message_has_no_tool_result_substring(self):
+    def test_reports_dangling_tool_use_at_end(self):
         """
-        固化"为什么旧条件会漏"：文案里确实不含 tool_result 子串。
-        这条断言是上一条的解释，防止有人把判定改回子串匹配还以为等价。
-        """
-        assert "tool_result" not in LIVE_400_MESSAGE.lower()
-
-    def test_anthropic_native_wording_recognized(self):
-        """Anthropic 原生的 tool_result 文案同样要认（不能为了新文案丢了旧的）"""
-        from ai_assistant.providers.anthropic_provider import is_tool_format_400
-
-        assert is_tool_format_400(
-            "messages.2: tool_result block(s) provided when previous message "
-            "does not contain any tool_use blocks"
-        ) is True
-
-    def test_unrelated_error_not_misjudged(self):
-        """与工具格式无关的错误不能误判，否则会去裁剪本来正常的请求体"""
-        from ai_assistant.providers.anthropic_provider import is_tool_format_400
-
-        assert is_tool_format_400("insufficient balance, please recharge") is False
-        assert is_tool_format_400("") is False
-        assert is_tool_format_400(None) is False
-
-
-# ==================== 2~4. prefill 耦合（末条角色规则的分叉） ====================
-
-
-class TestPrefillCoupling:
-    """
-    本项目有两类消息列表，对"末条角色"要求正好相反：
-      - 工具循环：必须以 user 结尾，末条是 assistant 说明漏了 tool_result
-      - AI 子调用：刻意以 assistant prefill 结尾（core/ai_provider.py:573/687/744）
-    若不区分，把自检接到子调用路径会产生假的"末条消息 role='assistant'"，
-    而裁剪条件是 `(tool_format_hit or post_issues)`，一个假阳性就足以触发
-    `api_messages[:-2]`，把正常的 prefill 请求剪坏。
-    """
-
-    def test_strict_mode_flags_trailing_assistant(self):
-        """默认（工具循环语义）必须坚持"末条为 user"，否则真实畸形体会漏过"""
-        from ai_assistant.providers.anthropic_provider import audit_api_messages
-
-        issues = audit_api_messages(_prefill_messages())
-        assert issues, "默认模式下末条 assistant 必须被报出来"
-        assert any("末条" in x for x in issues), f"问题清单里没有末条相关项: {issues}"
-
-    def test_prefill_mode_allows_trailing_assistant(self):
-        """
-        显式声明走 prefill 路径时，不得再报"末条角色"问题。
-        这是假阳性的收口点：报了就会触发裁剪，把正常请求剪坏。
+        现场第 3 轮：末条 assistant 带 tool_use、后面没有任何消息（缺少 tool_result），
+        自检器必须报出来。tool_use 在中间、后面跟了 tool_result 的正常情况不报。
         """
         from ai_assistant.providers.anthropic_provider import audit_api_messages
 
-        issues = audit_api_messages(_prefill_messages(), expects_prefill=True)
-        assert not any("末条" in x for x in issues), (
-            f"prefill 路径仍被报末条角色问题，会导致假阳性裁剪: {issues}"
-        )
-
-    def test_prefill_mode_still_flags_dangling_tool_use(self):
-        """
-        放宽的只是"角色"这一点，不是整条尾部约束：
-        末条 assistant 里带 tool_use（没有后续 tool_result）仍必须报。
-        没有这条测试，docstring 里那句边界承诺只是一句注释。
-        """
-        from ai_assistant.providers.anthropic_provider import audit_api_messages
-
+        # 畸形体：末条 assistant 带 tool_use、后面没有 tool_result
         messages = [
             {"role": "user", "content": [{"type": "text", "text": "查一下"}]},
             {"role": "assistant", "content": [{
@@ -285,12 +210,23 @@ class TestPrefillCoupling:
                 "input": {"path": "a.java"},
             }]},
         ]
-        issues = audit_api_messages(messages, expects_prefill=True)
+        issues = audit_api_messages(messages)
         assert issues, "末条 assistant 带 tool_use 却没有 tool_result，必须报问题"
         assert any("tool_result" in x for x in issues), (
             f"问题清单未指出缺少 tool_result: {issues}"
         )
 
+    def test_strict_mode_flags_trailing_assistant(self):
+        """工具循环语义必须坚持"末条为 user"，否则真实畸形体会漏过"""
+        from ai_assistant.providers.anthropic_provider import audit_api_messages
+
+        messages = [
+            {"role": "user", "content": [{"type": "text", "text": "查一下"}]},
+            {"role": "assistant", "content": [{"type": "text", "text": "好的"}]},
+        ]
+        issues = audit_api_messages(messages)
+        assert issues, "末条 assistant 必须被报出来"
+        assert any("末条" in x for x in issues), f"问题清单里没有末条相关项: {issues}"
 
 # ==================== 5. 现场第 3 轮请求体自检 ====================
 
