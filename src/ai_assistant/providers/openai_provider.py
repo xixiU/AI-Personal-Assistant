@@ -28,10 +28,10 @@ from ai_assistant.core.ai_provider import (
     _parse_prompt_safety_response,
     _DOC_FILTER_SYSTEM_PROMPT,
     wrap_user_data,
-    _join_prefill,
     parse_doc_index_list,
     log_subcall_degraded,
     flatten_message_text,
+    extract_first_json_object,
     ANSWER_PERSPECTIVE_PROMPT,
 )
 from ai_assistant.core.models import Message
@@ -94,7 +94,14 @@ def _parse_tool_arguments(raw: Any) -> Tuple[Dict[str, Any], str]:
 class OpenAIProvider(AIProvider):
     """OpenAI 兼容 API Provider"""
 
-    def __init__(self, base_url: str, api_key: str = "", model: str = "gpt-4", timeout: int = 30):
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str = "",
+        model: str = "gpt-4",
+        timeout: int = 30,
+        secondary_config: Optional[Dict[str, Any]] = None,
+    ):
         """
         初始化 OpenAI Provider
 
@@ -103,6 +110,7 @@ class OpenAIProvider(AIProvider):
             api_key: API 密钥（可选，某些本地服务不需要）
             model: 模型名称
             timeout: 请求超时时间（秒）
+            secondary_config: 二级模型配置字典（可选），包含 provider/base_url/api_key/model/timeout
         """
         super().__init__()
         self.base_url = base_url.rstrip('/')
@@ -114,7 +122,55 @@ class OpenAIProvider(AIProvider):
         self.max_rounds = 6
         self.max_time = 300
 
+        # 初始化二级模型
+        self.secondary_base_url: Optional[str] = None
+        self.secondary_api_key: Optional[str] = None
+        self.secondary_model: Optional[str] = None
+        self.secondary_timeout: Optional[int] = None
+
+        if secondary_config:
+            sec_model = secondary_config.get("model")
+            if sec_model:
+                # 继承主模型配置（留空时）
+                sec_provider = secondary_config.get("provider") or "openai"
+                sec_base_url = secondary_config.get("base_url") or base_url
+                sec_api_key = secondary_config.get("api_key") or api_key
+                sec_timeout = secondary_config.get("timeout") or timeout
+
+                if sec_provider == "openai":
+                    self.secondary_base_url = sec_base_url.rstrip('/')
+                    self.secondary_api_key = sec_api_key
+                    self.secondary_model = sec_model
+                    self.secondary_timeout = sec_timeout
+                    logger.info(f"二级模型配置: model={sec_model}, base_url={sec_base_url}")
+                else:
+                    # 跨 provider 类型不支持
+                    logger.warning(f"二级模型 provider={sec_provider} 与主模型不同，跨类型不支持，二级模型不可用")
+            else:
+                logger.info("二级模型 model 为空，所有调用走主模型")
+        else:
+            logger.info("未配置二级模型，所有调用走主模型")
+
         logger.info(f"OpenAI Provider 初始化: {base_url}, 模型: {model}")
+
+    def _get_model_config(self, use_secondary: bool = False) -> Tuple[str, str, str, int]:
+        """
+        获取模型配置（用于子调用）
+
+        Args:
+            use_secondary: 是否使用二级模型
+
+        Returns:
+            (base_url, api_key, model, timeout)
+        """
+        if use_secondary and self.secondary_model:
+            return (
+                self.secondary_base_url,
+                self.secondary_api_key,
+                self.secondary_model,
+                self.secondary_timeout,
+            )
+        return self.base_url, self.api_key, self.model, self.timeout
 
     def _send_with_context(
         self,
@@ -492,9 +548,11 @@ class OpenAIProvider(AIProvider):
         失败时降级为普通 prompt 调用，依赖 _parse_keyword_extraction_response 的
         正则/JSON 提取逻辑容错处理。
         """
+        base_url, api_key, model, timeout = self._get_model_config(use_secondary=True)
+
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         # 用户文本必须用 <user_input> 定界并后置指令：裸拼时模型会把用户的提问
         # 当成对自己的指令，转去回答问题而不是提取关键词（与 anthropic 侧同源缺陷）。
@@ -512,20 +570,22 @@ class OpenAIProvider(AIProvider):
         # 先尝试 JSON mode（OpenAI / 支持 JSON mode 的兼容接口）
         try:
             payload = {
-                "model": self.model,
+                "model": model,
                 "messages": messages,
                 "max_tokens": 150,
                 "response_format": {"type": "json_object"},
             }
             response = requests.post(
-                f"{self.base_url}/v1/chat/completions",
+                f"{base_url}/v1/chat/completions",
                 json=payload,
                 headers=headers,
-                timeout=30,
+                timeout=timeout,
             )
             response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"]
-            result = _parse_keyword_extraction_response(text, query_text[:50])
+            # 剥离可能的代码块后解析
+            json_str = extract_first_json_object(text)
+            result = _parse_keyword_extraction_response(json_str, query_text[:50])
             logger.info(
                 f"OpenAI 关键词提取(JSON mode): keywords={result.keywords}, "
                 f"generic={result.is_generic_tech}, query='{query_text[:50]}'"
@@ -537,19 +597,20 @@ class OpenAIProvider(AIProvider):
         # 降级：普通 prompt，依赖解析器容错
         try:
             payload = {
-                "model": self.model,
+                "model": model,
                 "messages": messages,
                 "max_tokens": 150,
             }
             response = requests.post(
-                f"{self.base_url}/v1/chat/completions",
+                f"{base_url}/v1/chat/completions",
                 json=payload,
                 headers=headers,
-                timeout=30,
+                timeout=timeout,
             )
             response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"]
-            result = _parse_keyword_extraction_response(text, query_text[:50])
+            json_str = extract_first_json_object(text)
+            result = _parse_keyword_extraction_response(json_str, query_text[:50])
             logger.info(
                 f"OpenAI 关键词提取(普通模式): keywords={result.keywords}, "
                 f"generic={result.is_generic_tech}, query='{query_text[:50]}'"
@@ -563,59 +624,62 @@ class OpenAIProvider(AIProvider):
         self,
         system_prompt: str,
         messages: List[Dict[str, Any]],
-        prefill: str,
+        model: Optional[str] = None,
     ) -> str:
         """
         执行近期历史关联判定子调用（OpenAI 兼容接口）。
 
         Args:
             system_prompt: system prompt
-            messages: 消息列表（末项为 assistant prefill）
-            prefill: assistant 预填文本
+            messages: 消息列表
+            model: 使用的模型（None 则用 self.model）
 
         Returns:
-            完整输出文本（含 prefill 前缀）
+            完整输出文本
 
         Raises:
             Exception: 调用失败时向上抛出
         """
+        base_url, api_key, use_model, timeout = self._get_model_config(use_secondary=True)
+
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         # OpenAI 兼容接口：system prompt 作为第一条 system 消息
         api_messages = [{"role": "system", "content": system_prompt}]
 
-        # 添加 user/assistant 消息（去掉末尾的 prefill，OpenAI 不支持）
-        for msg in messages[:-1]:  # 跳过末尾 prefill
+        # 添加 user/assistant 消息
+        for msg in messages:
             api_messages.append(msg)
 
         payload = {
-            "model": self.model,
+            "model": use_model,
             "messages": api_messages,
             "max_tokens": 100,
         }
 
         response = requests.post(
-            f"{self.base_url}/v1/chat/completions",
+            f"{base_url}/v1/chat/completions",
             json=payload,
             headers=headers,
-            timeout=30,
+            timeout=timeout,
         )
         response.raise_for_status()
         text = response.json()["choices"][0]["message"]["content"]
 
-        # OpenAI 不支持 prefill，返回的是完整 JSON，用 _join_prefill 处理可能的双前缀
-        return _join_prefill(prefill, text)
+        return text
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
         """
         使用 OpenAI 兼容接口判断输入是否为提示词攻击 / 敏感信息窃取。
         判定失败时 fail-open（返回放行值），避免误伤正常用户。
         """
+        base_url, api_key, model, timeout = self._get_model_config(use_secondary=True)
+
         headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
 
         # 同关键词提取：用户文本定界 + 指令后置，避免模型转去回答用户问题
         # 而不输出判定 JSON（实测会导致 JSON 解析失败并 fail-open 放行）。
@@ -632,19 +696,21 @@ class OpenAIProvider(AIProvider):
 
         # 先尝试 JSON mode，失败降级为普通调用（依赖解析器容错）
         for use_json_mode in (True, False):
-            payload = {"model": self.model, "messages": messages, "max_tokens": 150}
+            payload = {"model": model, "messages": messages, "max_tokens": 150}
             if use_json_mode:
                 payload["response_format"] = {"type": "json_object"}
             try:
                 response = requests.post(
-                    f"{self.base_url}/v1/chat/completions",
+                    f"{base_url}/v1/chat/completions",
                     json=payload,
                     headers=headers,
-                    timeout=30,
+                    timeout=timeout,
                 )
                 response.raise_for_status()
                 text = response.json()["choices"][0]["message"]["content"]
-                result = _parse_prompt_safety_response(text, query_text[:50])
+                # 剥离可能的代码块后解析
+                json_str = extract_first_json_object(text)
+                result = _parse_prompt_safety_response(json_str, query_text[:50])
                 if result.is_attack:
                     logger.info(
                         f"OpenAI 安全判定: attack={result.is_attack}, type={result.attack_type}, "

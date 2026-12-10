@@ -136,23 +136,24 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
 
 请提取工单字段（JSON 格式）："""
 
-            # 构建消息（参考 anthropic_provider 的 build_*_messages 模式）
+            # 构建消息（不再使用 prefill）
             messages = [
                 {"role": "user", "content": user_content},
-                {"role": "assistant", "content": "{"}  # prefill 强制 JSON 格式
             ]
 
-            # 调用 AI Provider 的子调用方法
+            # 调用 AI Provider 的子调用方法（走二级模型，这是简单的结构化提取任务）
             text = ai_provider._call_subcall(
                 system_prompt=system_prompt,
                 messages=messages,
                 max_tokens=500,
-                prefill="{",
                 subcall="ticket_field_extraction",
+                model=getattr(ai_provider, 'secondary_model', None),
             )
 
-            # 解析 JSON（text 已包含 prefill）
-            fields = json.loads(text)
+            # 解析 JSON（剥离可能的代码块）
+            from ai_assistant.core.ai_provider import extract_first_json_object
+            json_str = extract_first_json_object(text)
+            fields = json.loads(json_str)
             logger.info(f"AI 提取工单字段成功: {fields}")
             return fields
 

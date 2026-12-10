@@ -54,6 +54,13 @@ class Config:
     ai_timeout: int = 30
     ai_multimodal: bool = False
 
+    # 二级模型配置（可选，用于简单判定和文档查找）
+    ai_secondary_provider: str = ""
+    ai_secondary_base_url: str = ""
+    ai_secondary_api_key: str = ""
+    ai_secondary_model: str = ""
+    ai_secondary_timeout: int = 0  # 0 表示继承主模型 timeout
+
     # 飞书文档配置
     feishu_docs_enabled: bool = False
     feishu_docs_mcp_url: str = "http://localhost:50070/sse"
@@ -226,6 +233,14 @@ class Config:
                 config.ai_primary_base_url = primary.get("base_url", config.ai_primary_base_url)
                 config.ai_primary_api_key = primary.get("api_key", config.ai_primary_api_key)
                 config.ai_primary_model = primary.get("model", config.ai_primary_model)
+
+            if "secondary" in data["ai"]:
+                secondary = data["ai"]["secondary"]
+                config.ai_secondary_provider = secondary.get("provider", config.ai_secondary_provider)
+                config.ai_secondary_base_url = secondary.get("base_url", config.ai_secondary_base_url)
+                config.ai_secondary_api_key = secondary.get("api_key", config.ai_secondary_api_key)
+                config.ai_secondary_model = secondary.get("model", config.ai_secondary_model)
+                config.ai_secondary_timeout = secondary.get("timeout", config.ai_secondary_timeout)
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
             config.ai_multimodal = data["ai"].get("multimodal", config.ai_multimodal)

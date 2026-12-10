@@ -137,6 +137,15 @@ class AIAssistant:
         doc_manager = None
         self.doc_manager = None
 
+        # 准备二级模型配置
+        secondary_config = {
+            "provider": self.config.ai_secondary_provider or None,
+            "base_url": self.config.ai_secondary_base_url or None,
+            "api_key": self.config.ai_secondary_api_key or None,
+            "model": self.config.ai_secondary_model or None,
+            "timeout": self.config.ai_secondary_timeout if self.config.ai_secondary_timeout > 0 else None,
+        }
+
         if provider_type == "anthropic":
             from ai_assistant.providers.anthropic_provider import AnthropicProvider
             self.ai_provider = AnthropicProvider(
@@ -145,6 +154,7 @@ class AIAssistant:
                 base_url=self.config.ai_primary_base_url if self.config.ai_primary_base_url else None,
                 timeout=self.config.ai_timeout,
                 feedback_manager=self.feedback_manager,
+                secondary_config=secondary_config,
             )
         else:
             from ai_assistant.providers.openai_provider import OpenAIProvider
@@ -152,7 +162,8 @@ class AIAssistant:
                 base_url=self.config.ai_primary_base_url,
                 api_key=self.config.ai_primary_api_key,
                 model=self.config.ai_primary_model,
-                timeout=self.config.ai_timeout
+                timeout=self.config.ai_timeout,
+                secondary_config=secondary_config,
             )
 
         # 初始化代码排查工具（如果启用）
