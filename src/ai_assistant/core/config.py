@@ -43,7 +43,8 @@ class Config:
     log_files_inline_chars: int = 20000           # 直接注入 AI 的文本字符数上限，超出只给路径
     log_files_cleanup_hour: int = 23              # 每日清理时刻（0-23，本地时间）
     log_files_retention_hours: int = 24           # 保留时长（小时），早于此的文件被清理
-    log_files_allowed_ext: List[str] = None       # 允许的扩展名，None 时用内置默认
+    log_files_allowed_ext: List[str] = None       # 旧键，兼容保留：与 extra_ext 一样追加到内置默认
+    log_files_extra_ext: List[str] = None         # 在内置默认白名单基础上追加的扩展名
 
     # AI配置
     ai_primary_provider: str = "openai"
@@ -215,6 +216,7 @@ class Config:
             config.log_files_cleanup_hour = lf.get("cleanup_hour", config.log_files_cleanup_hour)
             config.log_files_retention_hours = lf.get("retention_hours", config.log_files_retention_hours)
             config.log_files_allowed_ext = lf.get("allowed_ext", config.log_files_allowed_ext)
+            config.log_files_extra_ext = lf.get("extra_ext", config.log_files_extra_ext)
 
         # 解析AI配置
         if "ai" in data:

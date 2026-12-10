@@ -12,6 +12,7 @@ AI 上下文，大文件/压缩包只告知 AI 本地路径，让它用代码排
 - 按会话分子目录存放，便于定位与整体清理。
 - 定时清理（默认每天 23:00 清理超过 24 小时的文件），避免磁盘无限增长。
 """
+import gzip
 import os
 import re
 import shutil
@@ -24,8 +25,57 @@ from typing import List, Optional, Tuple
 
 from loguru import logger
 
-# 默认允许的扩展名：以文本日志为主，zip/tar 用于整包日志
-_DEFAULT_ALLOWED_EXT = [".log", ".txt", ".out", ".err", ".zip", ".tar", ".tar.gz", ".tgz"]
+from ai_assistant.utils.text_stream import is_binary
+
+# 内置默认白名单：运维排查常见的文本格式 + 日志压缩包。
+# 配置项 log_files.extra_ext（以及旧键 allowed_ext）只会在此基础上**追加**，不会覆盖。
+# 防回归：旧实现是 `allowed_ext or 默认`，config 一写就整体替换默认，config 漏写
+# .tar.gz 时 .tar.gz 附件被当作"非日志类附件"跳过。
+#
+# 刻意不放：
+# - 可执行/二进制（.exe/.dll/.so/.jar 等）：对 AI 排查无用，只会占磁盘。
+# - 脚本（.sh/.bat/.ps1/.py）：附件只读不执行，本身无执行风险；但已有加固测试把
+#   payload.sh 作为必须拒收的样例，这里保持该决策，确有需要可用 extra_ext 追加。
+# - 办公文档（.docx/.xlsx/.pdf）：read_text_head 读不出可用文本。
+# - .env：几乎必然含凭据，默认不收，避免把密钥整段注入 AI 上下文。
+_DEFAULT_TEXT_EXT = [
+    ".log", ".txt", ".out", ".err",
+    ".sql", ".json", ".jsonl", ".yaml", ".yml", ".xml", ".toml",
+    ".properties", ".conf", ".cfg", ".ini",
+    ".csv", ".tsv", ".md",
+]
+# 压缩包：落地后解压，不读正文。.gz 覆盖 logrotate 产出的 app.log.1.gz 等单文件压缩。
+_ARCHIVE_EXT = [".zip", ".tar", ".tar.gz", ".tgz", ".gz"]
+_DEFAULT_ALLOWED_EXT = _DEFAULT_TEXT_EXT + _ARCHIVE_EXT
+
+# 配置中扩展名条目的合法形态：一段或多段 ".字母数字"，如 .sql、.tar.gz
+_EXT_ENTRY_RE = re.compile(r"^(\.[a-z0-9]{1,16})+$")
+
+
+def _normalize_ext_list(raw) -> List[str]:
+    """
+    把配置里的扩展名列表规范成小写、带前导点的形式，非法条目告警后丢弃。
+
+    兼容 YAML 写成单个字符串（extra_ext: ".sql"）的情况，否则会被逐字符迭代。
+    """
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    result: List[str] = []
+    for item in raw:
+        if not isinstance(item, str):
+            logger.warning(f"log_files 扩展名配置项不是字符串，已忽略: {item!r}")
+            continue
+        e = item.strip().lower()
+        if e and not e.startswith("."):
+            e = f".{e}"
+        if not _EXT_ENTRY_RE.match(e):
+            logger.warning(f"log_files 扩展名配置项格式不合法，已忽略: {item!r}（应形如 .sql 或 .tar.gz）")
+            continue
+        result.append(e)
+    return result
+
 
 # zip 解压防护上限
 _ZIP_MAX_ENTRIES = 200
@@ -201,6 +251,7 @@ class LogFileManager:
         cleanup_hour: int = 23,
         retention_hours: int = 24,
         allowed_ext: Optional[List[str]] = None,
+        extra_ext: Optional[List[str]] = None,
     ):
         """
         Args:
@@ -210,7 +261,8 @@ class LogFileManager:
             inline_chars: 直接注入 AI 的文本字符上限，超出只给路径
             cleanup_hour: 每日清理时刻（0-23）
             retention_hours: 文件保留时长（小时）
-            allowed_ext: 允许的扩展名列表（None 用内置默认）
+            allowed_ext: 旧配置键，兼容保留。语义已从"替换默认"改为"追加到默认"
+            extra_ext: 在内置默认白名单基础上追加的扩展名
         """
         self.enabled = enabled
         self.base_dir = os.path.abspath(base_dir)
@@ -218,10 +270,20 @@ class LogFileManager:
         self.inline_chars = max(0, int(inline_chars))
         self.cleanup_hour = max(0, min(23, int(cleanup_hour)))
         self.retention_seconds = max(1, int(retention_hours)) * 3600
-        self.allowed_ext = [
-            e.lower() if e.startswith(".") else f".{e.lower()}"
-            for e in (allowed_ext or _DEFAULT_ALLOWED_EXT)
-        ]
+
+        # 白名单 = 内置默认 ∪ 旧键 allowed_ext ∪ 新键 extra_ext（保序去重）。
+        # 配置永远只能扩大白名单，不能让默认格式失效（防回归，见 _DEFAULT_ALLOWED_EXT 注释）。
+        legacy = _normalize_ext_list(allowed_ext)
+        extra = _normalize_ext_list(extra_ext)
+        merged: List[str] = []
+        for e in _DEFAULT_ALLOWED_EXT + legacy + extra:
+            if e not in merged:
+                merged.append(e)
+        self.allowed_ext = merged
+        # 解压后判定"文本日志"的后缀：白名单中除压缩包以外的全部，
+        # 与准入白名单保持一致（解压包内的 .sql 等也要列给 AI）
+        self.text_ext = tuple(e for e in merged if e not in _ARCHIVE_EXT)
+
         self._cleanup_thread: Optional[threading.Thread] = None
         self._stop_event = threading.Event()
 
@@ -229,7 +291,8 @@ class LogFileManager:
             os.makedirs(self.base_dir, exist_ok=True)
             logger.info(
                 f"日志文件处理已启用: dir={self.base_dir}, 单文件上限={max_size_mb}MB, "
-                f"注入上限={self.inline_chars}字符, 每日{self.cleanup_hour}:00清理超过{retention_hours}小时的文件"
+                f"注入上限={self.inline_chars}字符, 每日{self.cleanup_hour}:00清理超过{retention_hours}小时的文件, "
+                f"配置追加扩展名={[e for e in merged if e not in _DEFAULT_ALLOWED_EXT] or '无'}"
             )
 
     # ============ 扩展名与大小校验 ============
@@ -242,17 +305,23 @@ class LogFileManager:
         （"log" 取不到 ".log"），且不剥 NTFS 数据流后缀。调用方既可以传原始名
         也可以传清洗后的名字，判定结果一致。
 
-        特殊处理双后缀（.tar.gz, .tgz）：这些在白名单中但 split_name_ext 识别不出。
+        多段后缀（如 .tar.gz，或配置追加的 .log.gz）split_name_ext 只取得到最后一段，
+        这里对白名单中所有多段后缀通用地做 endswith 判断，不再逐个硬编码。
         """
-        # 先检查双后缀
         name_lower = (file_name or "").lower()
-        if name_lower.endswith(".tar.gz") and ".tar.gz" in self.allowed_ext:
+        if any(name_lower.endswith(e) for e in self.allowed_ext if e.count(".") > 1):
             return True
-        if name_lower.endswith(".tgz") and ".tgz" in self.allowed_ext:
-            return True
-
-        # 再走原来的单后缀逻辑
         return split_name_ext(file_name or "")[1].lower() in self.allowed_ext
+
+    def describe_allowed(self) -> str:
+        """给用户/AI 的提示文案用的扩展名清单，与实际白名单同源，避免文案过时"""
+        return "/".join(self.allowed_ext)
+
+    @staticmethod
+    def is_gzip_single(path: str) -> bool:
+        """单文件 .gz（非 .tar.gz）"""
+        lower = path.lower()
+        return lower.endswith(".gz") and not lower.endswith(".tar.gz")
 
     # ============ 落地 ============
 
@@ -443,10 +512,65 @@ class LogFileManager:
             logger.warning(f"tar 解压失败: path={tar_path}, error={e}")
             return None, []
 
-    @staticmethod
-    def _is_text_log(path: str) -> bool:
-        """判断是否为可直接阅读的文本日志"""
-        return os.path.splitext(path)[1].lower() in (".log", ".txt", ".out", ".err")
+    def extract_gz(self, gz_path: str) -> Tuple[Optional[str], List[str]]:
+        """
+        解压单文件 .gz（如 logrotate 产出的 app.log.1.gz）到同名子目录。
+
+        旧实现没有这条分支：.gz 不在白名单里直接被跳过；即使配置追加了 .gz，
+        也会落到 read_text_head 把 gzip 二进制当文本读，注入给 AI 一堆乱码。
+
+        实为 tar 包却叫 .gz（如 logs.gz）时转交 extract_tar。
+        解压量受 _ZIP_MAX_TOTAL_BYTES 限制，超出即停止并删除半成品（防解压炸弹）。
+
+        Returns:
+            (解压目录, 解压出的文本文件路径列表)；失败时 (None, [])
+        """
+        try:
+            if tarfile.is_tarfile(gz_path):
+                return self.extract_tar(gz_path)
+        except Exception as e:
+            logger.debug(f"tar 探测失败，按单文件 gz 处理: path={gz_path}, error={e}")
+
+        base = os.path.basename(gz_path)
+        inner_name = base[:-3] if base.lower().endswith(".gz") else base
+        inner_name = sanitize_filename(inner_name, fallback="decompressed.log")
+        out_dir = gz_path[:-3] + "_unzipped" if gz_path.lower().endswith(".gz") else gz_path + "_unzipped"
+        target = os.path.join(out_dir, inner_name)
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            total = 0
+            with gzip.open(gz_path, "rb") as src, open(target, "wb") as dst:
+                while True:
+                    chunk = src.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > _ZIP_MAX_TOTAL_BYTES:
+                        raise ValueError("gz 解压总量超过上限（疑似解压炸弹）")
+                    dst.write(chunk)
+        except Exception as e:
+            logger.warning(f"gz 解压失败: path={gz_path}, error={e}")
+            try:
+                if os.path.exists(target):
+                    os.remove(target)
+            except OSError as rm_err:
+                logger.warning(f"gz 半成品清理失败: path={target}, error={rm_err}")
+            return None, []
+
+        # 轮转名 app.log.1 的后缀是 .1，按后缀判不出；用户明确发来的单个 gz，
+        # 只要解出来不是二进制就列给 AI
+        extracted = [] if is_binary(target, 8192) else [target]
+        logger.info(f"gz 已解压: {gz_path} → {target}, 文本 {len(extracted)} 个")
+        return out_dir, extracted
+
+    def _is_text_log(self, path: str) -> bool:
+        """
+        判断解压出的文件是否为可直接阅读的文本。
+
+        与准入白名单同源（self.text_ext），防回归：旧实现硬编码
+        (".log", ".txt", ".out", ".err")，白名单放进 .sql 后包内的 .sql 仍不会列给 AI。
+        """
+        return os.path.splitext(path)[1].lower() in self.text_ext
 
     # ============ 读取 ============
 

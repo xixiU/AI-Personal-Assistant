@@ -258,3 +258,39 @@ def test_extract_tar_on_non_tar(manager):
     out_dir, extracted = manager.extract_tar(path)
     assert out_dir is None
     assert extracted == []
+
+
+# ============ 配置只追加不覆盖（防回归） ============
+
+def test_legacy_allowed_ext_does_not_drop_defaults(tmp_path):
+    """
+    防回归：旧实现 `allowed_ext or 默认`，config 只写 [".log"] 时默认整体被替换，
+    .tar.gz / .sql 附件被当作"非日志类附件"跳过。走真实 Config.load，同时验证
+    allowed_ext / extra_ext 两个键都被消费到。
+    """
+    from ai_assistant.core.config import Config
+
+    cfg_path = tmp_path / "c.yaml"
+    cfg_path.write_text(
+        'log_files:\n  allowed_ext: [".log"]\n  extra_ext: [".trace"]\n', encoding="utf-8"
+    )
+    cfg = Config.load(str(cfg_path))
+    m = LogFileManager(
+        enabled=False,
+        base_dir=str(tmp_path / "logs"),
+        allowed_ext=cfg.log_files_allowed_ext,
+        extra_ext=cfg.log_files_extra_ext,
+    )
+    assert m.is_allowed("logs.tar.gz")
+    assert m.is_allowed("dump.sql")
+    assert m.is_allowed("x.trace")       # extra_ext 真的被读到
+    assert not m.is_allowed("payload.sh")
+
+
+def test_extract_zip_lists_sql(manager, tmp_path):
+    """防回归：_is_text_log 曾硬编码四种后缀，包内 .sql 不会列给 AI"""
+    z = tmp_path / "bundle.zip"
+    _make_zip(z, [("db/init.sql", "CREATE TABLE t (id int);"), ("c.bin", "x")])
+    _, extracted = manager.extract_zip(str(z))
+    assert [os.path.basename(p) for p in extracted] == ["init.sql"]
+

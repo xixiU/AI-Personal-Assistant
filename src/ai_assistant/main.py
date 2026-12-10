@@ -355,6 +355,7 @@ class AIAssistant:
             cleanup_hour=getattr(self.config, "log_files_cleanup_hour", 23),
             retention_hours=getattr(self.config, "log_files_retention_hours", 24),
             allowed_ext=getattr(self.config, "log_files_allowed_ext", None),
+            extra_ext=getattr(self.config, "log_files_extra_ext", None),
         )
         self.log_file_manager.start_cleanup_scheduler()
 
@@ -1469,7 +1470,7 @@ class AIAssistant:
                             logger.info(f"富文本中跳过 {skipped} 个非日志类附件")
                             attachment_notice = (
                                 f"（用户发送了 {skipped} 个附件，类型不在支持范围内"
-                                f"——仅支持 .log/.txt/.out/.err/.zip）"
+                                f"——仅支持 {manager.describe_allowed()}）"
                             )
                         if allowed_files:
                             log_contents = adapter._collect_log_files(
@@ -1548,7 +1549,7 @@ class AIAssistant:
                     logger.info(f"跳过非日志类附件: {file_name}")
                     notice = (
                         "（用户发送了一个附件，类型不在支持范围内"
-                        "——仅支持 .log/.txt/.out/.err/.zip）"
+                        f"——仅支持 {manager.describe_allowed()}）"
                     )
                 else:
                     log_contents = adapter._collect_log_files(

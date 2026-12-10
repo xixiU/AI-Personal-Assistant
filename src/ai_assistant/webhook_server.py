@@ -830,7 +830,7 @@ class WebhookServer:
             if not manager.is_allowed(raw_name):
                 # 回显清洗后的名字：原始名可能带控制字符/路径分隔符，不直接拼进响应
                 shown = sanitize_filename(raw_name, fallback="attachment")
-                return [], f"不支持的文件类型：{shown}（仅支持 .log/.txt/.out/.err/.zip）"
+                return [], f"不支持的文件类型：{shown}（仅支持 {manager.describe_allowed()}）"
 
             # 日志与回显一律用清洗后的名字，不直接拼原始名。
             # split_name_ext 保证清洗不改变扩展名（见其 docstring 的"核心不变式"），
@@ -894,6 +894,21 @@ class WebhookServer:
                         f"其中文本日志 {len(extracted)} 个：\n{listing}"
                         if extracted else
                         f"这是一个压缩包，已解压到 {out_dir or path}，未发现文本日志文件。"
+                    ),
+                }))
+            elif manager.is_gzip_single(path):
+                # 单文件 .gz（如 app.log.1.gz）：先解压，不能按文本读 gzip 二进制
+                out_dir, extracted = manager.extract_gz(path)
+                listing = "\n".join(f"- {p}" for p in extracted[:50])
+                contents.append(Content(type="log_file", data={
+                    "name": safe_name,
+                    "path": out_dir or path,
+                    "text": "",
+                    "note": (
+                        f"这是一个 gzip 压缩文件，已解压到本地目录 {out_dir or path}。"
+                        f"其中文本日志 {len(extracted)} 个：\n{listing}"
+                        if extracted else
+                        f"这是一个 gzip 压缩文件，解压失败或解压结果不是文本：{out_dir or path}。"
                     ),
                 }))
             else:

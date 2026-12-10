@@ -37,7 +37,11 @@ log_files:
                                # 由 AI 用日志工具（search_log/read_log_lines）按关键词检索全文
   cleanup_hour: 23             # 每日清理时刻（0-23，本地时间）
   retention_hours: 24          # 保留时长（小时），早于此的文件在清理时删除
-  allowed_ext: [".log", ".txt", ".out", ".err", ".zip"]  # 允许的扩展名白名单
+  # 扩展名白名单：内置默认已覆盖运维常见格式（.log/.txt/.out/.err/.sql/.json/.jsonl/
+  # .yaml/.yml/.xml/.toml/.properties/.conf/.cfg/.ini/.csv/.tsv/.md 及
+  # .zip/.tar/.tar.gz/.tgz/.gz），无需配置。extra_ext 只在默认基础上追加，不会覆盖默认。
+  # 旧键 allowed_ext 仍兼容，语义同样是追加。
+  extra_ext: []                # 例：[".trace", ".log.gz"]
 
 # AI配置
 ai:
