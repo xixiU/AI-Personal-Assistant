@@ -70,6 +70,8 @@ class Config:
     feishu_docs_doc_base_url: str = ""  # 飞书文档域名（如 https://xxx.feishu.cn）
     feishu_docs_cache_dir: str = "./data/feishu_docs"
     feishu_docs_cache_ttl: int = 86400  # 缓存有效期（秒），默认1天
+    # 关键词提取结果短时缓存（秒），<=0 关闭；现场旧配置不配此键时靠默认值生效
+    feishu_docs_keyword_cache_ttl: int = 1800
     feishu_docs_sources: List[str] = None  # 知识库/云空间 token 列表
 
     # 统一告警通道（文档同步失败、提示词攻击拦截等都走这里）
@@ -259,6 +261,9 @@ class Config:
             config.feishu_docs_doc_base_url = docs.get("doc_base_url", config.feishu_docs_doc_base_url)
             config.feishu_docs_cache_dir = docs.get("cache_dir", config.feishu_docs_cache_dir)
             config.feishu_docs_cache_ttl = docs.get("cache_ttl", config.feishu_docs_cache_ttl)
+            config.feishu_docs_keyword_cache_ttl = docs.get(
+                "keyword_cache_ttl", config.feishu_docs_keyword_cache_ttl
+            )
             config.feishu_docs_sources = docs.get("sources", config.feishu_docs_sources)
             # 向后兼容：旧配置把 alert_webhook 放在 feishu_docs 下，先读到统一字段
             if "alert_webhook" in docs:

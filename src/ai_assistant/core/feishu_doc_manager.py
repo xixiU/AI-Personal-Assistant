@@ -5,12 +5,14 @@
 使用统一的 list_children 和 read_document 工具，自动识别知识库和云空间。
 """
 
+import hashlib
 import json
 import re
 import time
 import threading
+from collections import OrderedDict
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 
 from ai_assistant.core.simple_mcp_client import SimpleMCPClient
@@ -18,6 +20,83 @@ from ai_assistant.core.hybrid_search import HybridSearchEngine
 from ai_assistant.core.ai_provider import KeywordExtractionResult
 from ai_assistant.utils.log_summary import summarize_text
 from ai_assistant.utils.local_doc_grep import grep_local_docs, split_local_docs_by_mode
+
+
+# 关键词提取结果短时缓存默认值。config.yaml 被 gitignore，现场旧配置不配
+# feishu_docs.keyword_cache_ttl 时靠这里的默认值生效。
+DEFAULT_KEYWORD_CACHE_TTL = 1800
+KEYWORD_CACHE_MAX_ENTRIES = 1024
+
+
+class KeywordResultCache:
+    """
+    关键词提取 + 通用分类结果的线程安全 TTL 缓存（超上限按 LRU 淘汰）。
+
+    只用于 extract_keywords 这一个二级子调用：同一问题（规范化后）短时间内重复提问时
+    省掉一次 LLM 调用。安全判定、主回答一律不缓存——它们的结果决定放行与回答内容，
+    缓存会让配置/提示词变更后的行为滞后。
+
+    key 为 sha1(规范化文本)：只折叠空白（strip + 连续空白合一），不做大小写/全半角归一，
+    避免把语义可能不同的提问合并成同一条。调用方只应放入解析成功的结果。
+    """
+
+    def __init__(self, ttl_seconds: float, max_entries: int = KEYWORD_CACHE_MAX_ENTRIES) -> None:
+        self.ttl_seconds: float = ttl_seconds
+        self.max_entries: int = max(1, max_entries)
+        self._data: "OrderedDict[str, Tuple[float, KeywordExtractionResult]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        """TTL <= 0 时关闭缓存"""
+        return self.ttl_seconds > 0
+
+    @staticmethod
+    def make_key(query_text: str) -> str:
+        """规范化后取 sha1；规范化结果为空时返回空串（空串不缓存）"""
+        normalized = " ".join((query_text or "").split())
+        if not normalized:
+            return ""
+        return hashlib.sha1(normalized.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _copy(result: KeywordExtractionResult) -> KeywordExtractionResult:
+        # 返回副本：keywords 是可变 list，调用方改它不能污染缓存
+        return KeywordExtractionResult(
+            keywords=list(result.keywords), is_generic_tech=result.is_generic_tech
+        )
+
+    def get(self, key: str) -> Optional[KeywordExtractionResult]:
+        """命中且未过期返回副本，否则返回 None（过期条目顺手删除）"""
+        if not self.enabled or not key:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            item = self._data.get(key)
+            if item is None:
+                return None
+            expires_at, result = item
+            if expires_at <= now:
+                del self._data[key]
+                return None
+            self._data.move_to_end(key)
+            return self._copy(result)
+
+    def put(self, key: str, result: KeywordExtractionResult) -> None:
+        """写入（覆盖并刷新过期时间），超上限淘汰最久未使用的条目"""
+        if not self.enabled or not key:
+            return
+        expires_at = time.monotonic() + self.ttl_seconds
+        with self._lock:
+            self._data[key] = (expires_at, self._copy(result))
+            self._data.move_to_end(key)
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        """清空缓存（更换 AI provider 时调用）"""
+        with self._lock:
+            self._data.clear()
 
 
 class FeishuDocManager:
@@ -39,6 +118,7 @@ class FeishuDocManager:
         batch_size: int = 32,
         doc_base_url: str = "",
         alert_webhook: Optional[str] = None,
+        keyword_cache_ttl: float = DEFAULT_KEYWORD_CACHE_TTL,
     ):
         """
         Args:
@@ -54,6 +134,7 @@ class FeishuDocManager:
             batch_size: Embedding 批处理大小（GPU: 128-256, CPU: 16-32）
             doc_base_url: 飞书文档域名（如 https://xxx.feishu.cn），用于生成文档链接
             alert_webhook: 飞书告警 Webhook URL（可选）
+            keyword_cache_ttl: 关键词提取结果缓存有效期（秒），<=0 关闭，默认 1800
         """
         self.mcp_client = SimpleMCPClient(mcp_url)
         self.cache_dir = Path(cache_dir)
@@ -72,6 +153,7 @@ class FeishuDocManager:
         self._sync_thread = None
         self._stop_event = threading.Event()
         self._ai_provider = None  # AI provider 用于标题过滤，在初始化后设置
+        self._keyword_cache = KeywordResultCache(ttl_seconds=self._resolve_ttl(keyword_cache_ttl))
 
         # 混合检索引擎（支持 GPU 加速）
         vector_db_dir = str(Path(cache_dir) / "_vector_db")
@@ -893,10 +975,20 @@ class FeishuDocManager:
         """
         # 优先通过 AI provider 提取（统一接口，所有 Provider 均支持）
         if self._ai_provider:
+            cache_key = KeywordResultCache.make_key(query_text)
+            cached = self._keyword_cache.get(cache_key)
+            if cached is not None:
+                logger.info(
+                    f"关键词提取命中缓存（跳过 LLM）: keywords={cached.keywords}, "
+                    f"generic={cached.is_generic_tech}, {summarize_text(query_text, label='query')}"
+                )
+                return cached
             try:
                 result = self._ai_provider.extract_keywords(query_text)
-                # provider 返回了有效关键词或进行了分类，直接使用
+                # provider 返回了有效关键词或进行了分类，直接使用。
+                # 只缓存这种解析成功的结果；降级的空结果不缓存，下次仍重新调用 LLM。
                 if result.keywords or result.is_generic_tech:
+                    self._keyword_cache.put(cache_key, result)
                     return result
                 # keywords 为空时降级，但保留 is_generic_tech=False
             except Exception as e:
@@ -1153,6 +1245,17 @@ class FeishuDocManager:
     def set_ai_provider(self, ai_provider):
         """设置 AI provider（用于标题过滤）"""
         self._ai_provider = ai_provider
+        # 换了 provider（模型可能不同）时旧的提取结果不再可信
+        self._keyword_cache.clear()
+
+    @staticmethod
+    def _resolve_ttl(raw: Any) -> float:
+        """解析关键词缓存 TTL：非法值回落默认值，<=0 表示关闭"""
+        try:
+            return float(raw) if raw is not None else float(DEFAULT_KEYWORD_CACHE_TTL)
+        except (TypeError, ValueError):
+            logger.warning(f"keyword_cache_ttl 配置非法，使用默认值 {DEFAULT_KEYWORD_CACHE_TTL}s: {raw!r}")
+            return float(DEFAULT_KEYWORD_CACHE_TTL)
 
     def _send_alert(self, source_token: str, source_type: str, error_msg: str):
         """发送飞书告警（如果配置了 webhook）"""

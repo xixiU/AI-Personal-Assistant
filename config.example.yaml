@@ -145,6 +145,7 @@ feishu_docs:
   doc_base_url: "https://xxx.feishu.cn"  # 飞书文档域名（用于生成文档链接）
   cache_dir: "./data/feishu_docs"        # 本地缓存目录
   cache_ttl: 86400                       # 缓存有效期（秒），1天=86400
+  keyword_cache_ttl: 1800                # 可选，关键词提取结果短时缓存（秒），同一问题重复提问省一次二级模型调用；<=0 关闭，不配默认 1800
   sources:                               # 文档源配置（必须明确 type，避免 MCP auto 模式重试）
     # 知识库示例（type: wiki）
     # - token: "C5RNwyHtWikA4LkBN9trd4u8zFd"

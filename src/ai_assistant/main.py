@@ -238,6 +238,7 @@ class AIAssistant:
                 batch_size=getattr(self.config, 'vector_db_batch_size', 32),
                 doc_base_url=getattr(self.config, 'feishu_docs_doc_base_url', ''),
                 alert_webhook=getattr(self.config, 'alert_webhook', None),
+                keyword_cache_ttl=getattr(self.config, 'feishu_docs_keyword_cache_ttl', 1800),
             )
             # 回填 doc_manager 到 Provider
             self.ai_provider.doc_manager = doc_manager
