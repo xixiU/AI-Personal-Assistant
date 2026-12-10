@@ -59,9 +59,6 @@
 # ✅ 正确：从配置读取
 base_url = self.base_url  # 或 config["bot_api"]["base_url"]
 url = f"{base_url}/open-apis/im/v1/messages"
-
-# ❌ 错误：硬编码官方地址
-url = "https://open.feishu.cn/open-apis/im/v1/messages"
 ```
 
 ## 项目结构
