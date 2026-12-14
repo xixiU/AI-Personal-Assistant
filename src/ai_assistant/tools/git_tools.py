@@ -102,11 +102,12 @@ class GitTools:
                 if args[0] == "grep" and result.returncode == 128:
                     logger.debug(f"Git grep 正则无效: {' '.join(args)}, stderr={result.stderr}")
                 else:
-                    logger.error(f"Git 命令失败: {' '.join(args)}, returncode={result.returncode}, stderr={result.stderr}")
+                    # 只在此处记录 debug 日志，外层 run_git_command 会记录 warning 并给出友好提示
+                    logger.debug(f"Git 命令失败: {' '.join(args)}, returncode={result.returncode}, stderr={result.stderr}")
                 raise subprocess.CalledProcessError(result.returncode, ["git"] + args, result.stdout, result.stderr)
             return result.stdout
         except subprocess.TimeoutExpired as e:
-            logger.error(f"Git 命令超时: {' '.join(args)}")
+            logger.warning(f"Git 命令超时: {' '.join(args)}")
             raise
 
     def _validate_ref(self, ref: str) -> bool:
@@ -124,6 +125,67 @@ class GitTools:
             return True
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
             return False
+
+    def _resolve_ref(self, ref: str) -> Optional[str]:
+        """
+        解析 ref，当 ref 不存在时自动尝试常见变体（如 origin/<ref>）
+
+        Args:
+            ref: 用户提供的 git 引用
+
+        Returns:
+            解析后的有效 ref，解析失败返回 None
+        """
+        # 先尝试原始 ref
+        if self._validate_ref(ref):
+            return ref
+
+        # 尝试常见的远程分支前缀
+        candidates = [
+            f"origin/{ref}",
+            f"remotes/origin/{ref}",
+        ]
+
+        for candidate in candidates:
+            if self._validate_ref(candidate):
+                logger.info(f"ref '{ref}' 自动解析为 '{candidate}'")
+                return candidate
+
+        return None
+
+    def _find_similar_refs(self, ref: str, limit: int = 5) -> List[str]:
+        """
+        查找与给定 ref 相似的分支/tag
+
+        Args:
+            ref: 查找目标
+            limit: 最多返回数量
+
+        Returns:
+            相似的 ref 列表
+        """
+        try:
+            # 获取所有分支和 tag
+            branches_output = self._run_git_command(["branch", "-r"], timeout=5)
+            branches = [
+                line.strip().replace("origin/", "")
+                for line in branches_output.strip().split("\n")
+                if line.strip() and "HEAD" not in line
+            ]
+
+            tags_output = self._run_git_command(["tag", "-l"], timeout=5)
+            tags = [line.strip() for line in tags_output.strip().split("\n") if line.strip()]
+
+            all_refs = branches + tags
+
+            # 简单的相似度匹配：包含相同子串
+            ref_lower = ref.lower()
+            similar = [r for r in all_refs if ref_lower in r.lower() or r.lower() in ref_lower]
+
+            return similar[:limit]
+        except Exception as e:
+            logger.debug(f"查找相似 ref 失败: {e}")
+            return []
 
     def _validate_path(self, path: str) -> bool:
         """
@@ -637,9 +699,18 @@ class GitTools:
         """
         ref = ref or self.default_ref
 
-        # 安全检查
-        if not self._validate_ref(ref):
-            return {"error": f"无效的 ref: {ref}", "results": []}
+        # 安全检查：尝试解析 ref
+        resolved_ref = self._resolve_ref(ref)
+        if not resolved_ref:
+            similar = self._find_similar_refs(ref)
+            error_msg = f"无效的 ref: {ref}"
+            if similar:
+                error_msg += f"。可能的分支/tag: {', '.join(similar)}。请用 list_refs 工具查看所有可用分支"
+            else:
+                error_msg += "。请用 list_refs 工具查看所有可用分支"
+            return {"error": error_msg, "results": [], "success": False}
+
+        ref = resolved_ref
 
         reject = self._check_query(query)
         if reject:
@@ -791,8 +862,17 @@ class GitTools:
         """
         ref = ref or self.default_ref
 
-        if not self._validate_ref(ref):
-            return {"error": f"无效的 ref: {ref}", "files": []}
+        resolved_ref = self._resolve_ref(ref)
+        if not resolved_ref:
+            similar = self._find_similar_refs(ref)
+            error_msg = f"无效的 ref: {ref}"
+            if similar:
+                error_msg += f"。可能的分支/tag: {', '.join(similar)}。请用 list_refs 工具查看所有可用分支"
+            else:
+                error_msg += "。请用 list_refs 工具查看所有可用分支"
+            return {"error": error_msg, "files": [], "success": False}
+
+        ref = ref or self.default_ref
 
         try:
             pattern = name_pattern.strip()
@@ -803,26 +883,26 @@ class GitTools:
                 pattern = pattern + "*"
 
             output = self._run_git_command(
-                ["ls-files", f"--with-tree={ref}", "--", pattern]
+                ["ls-files", f"--with-tree={resolved_ref}", "--", pattern]
             )
             files = [line.strip() for line in output.strip().split("\n") if line.strip()]
 
             logger.info(
-                f"find_files: pattern='{name_pattern}', ref={ref}, files={len(files)}"
+                f"find_files: pattern='{name_pattern}', ref={resolved_ref}, files={len(files)}"
             )
             return {
                 "name_pattern": name_pattern,
-                "ref": ref,
+                "ref": resolved_ref,
                 "files": files[:max_results],
                 "total": len(files),
                 "truncated": len(files) > max_results
             }
         except subprocess.CalledProcessError as e:
             logger.error(f"find_files 失败: {e}")
-            return {"error": str(e), "files": []}
+            return {"error": str(e), "files": [], "success": False}
         except Exception as e:
             logger.error(f"find_files 异常: {e}")
-            return {"error": str(e), "files": []}
+            return {"error": str(e), "files": [], "success": False}
 
     def read_file(
         self,
@@ -846,14 +926,21 @@ class GitTools:
         ref = ref or self.default_ref
 
         # 安全检查
-        if not self._validate_ref(ref):
-            return {"error": f"无效的 ref: {ref}"}
+        resolved_ref = self._resolve_ref(ref)
+        if not resolved_ref:
+            similar = self._find_similar_refs(ref)
+            error_msg = f"无效的 ref: {ref}"
+            if similar:
+                error_msg += f"。可能的分支/tag: {', '.join(similar)}。请用 list_refs 工具查看所有可用分支"
+            else:
+                error_msg += "。请用 list_refs 工具查看所有可用分支"
+            return {"error": error_msg, "success": False}
 
         if not self._validate_path(path):
-            return {"error": f"无效的路径: {path}"}
+            return {"error": f"无效的路径: {path}", "success": False}
 
         try:
-            output = self._run_git_command(["show", f"{ref}:{path}"])
+            output = self._run_git_command(["show", f"{resolved_ref}:{path}"])
             lines = output.split("\n")
 
             # 截取指定行范围
@@ -864,13 +951,13 @@ class GitTools:
 
             content = "\n".join(lines)
             logger.info(
-                f"read_file: path={path}, ref={ref}, "
+                f"read_file: path={path}, ref={resolved_ref}, "
                 f"lines={start_line or 1}-{end_line or len(lines)}, size={len(content)}"
             )
 
             return {
                 "path": path,
-                "ref": ref,
+                "ref": resolved_ref,
                 "content": content,
                 "start_line": start_line or 1,
                 "end_line": end_line or len(lines),
@@ -878,13 +965,13 @@ class GitTools:
             }
         except subprocess.CalledProcessError as e:
             if "does not exist" in e.stderr or "Path" in e.stderr:
-                logger.warning(f"read_file: 文件不存在: {path} @ {ref}")
-                return {"error": f"文件不存在: {path}"}
+                logger.warning(f"read_file: 文件不存在: {path} @ {resolved_ref}")
+                return {"error": f"文件不存在: {path}", "success": False}
             logger.error(f"read_file 失败: {e}")
-            return {"error": str(e)}
+            return {"error": str(e), "success": False}
         except Exception as e:
             logger.error(f"read_file 异常: {e}")
-            return {"error": str(e)}
+            return {"error": str(e), "success": False}
 
     def list_dir(self, path: str = "", ref: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -900,31 +987,38 @@ class GitTools:
         ref = ref or self.default_ref
 
         # 安全检查
-        if not self._validate_ref(ref):
-            return {"error": f"无效的 ref: {ref}"}
+        resolved_ref = self._resolve_ref(ref)
+        if not resolved_ref:
+            similar = self._find_similar_refs(ref)
+            error_msg = f"无效的 ref: {ref}"
+            if similar:
+                error_msg += f"。可能的分支/tag: {', '.join(similar)}。请用 list_refs 工具查看所有可用分支"
+            else:
+                error_msg += "。请用 list_refs 工具查看所有可用分支"
+            return {"error": error_msg, "success": False}
 
         if path and not self._validate_path(path):
-            return {"error": f"无效的路径: {path}"}
+            return {"error": f"无效的路径: {path}", "success": False}
 
         try:
-            target = f"{ref}:{path}" if path else ref
+            target = f"{resolved_ref}:{path}" if path else resolved_ref
             output = self._run_git_command(["ls-tree", "--name-only", target])
             entries = [line.strip() for line in output.strip().split("\n") if line.strip()]
 
-            logger.info(f"list_dir: path={path or '/'}, ref={ref}, entries={len(entries)}")
+            logger.info(f"list_dir: path={path or '/'}, ref={resolved_ref}, entries={len(entries)}")
             return {
                 "path": path or "/",
-                "ref": ref,
+                "ref": resolved_ref,
                 "entries": entries
             }
         except subprocess.CalledProcessError as e:
             if "not a tree" in e.stderr:
-                return {"error": f"不是目录: {path}"}
+                return {"error": f"不是目录: {path}", "success": False}
             logger.error(f"list_dir 失败: {e}")
-            return {"error": str(e)}
+            return {"error": str(e), "success": False}
         except Exception as e:
             logger.error(f"list_dir 异常: {e}")
-            return {"error": str(e)}
+            return {"error": str(e), "success": False}
 
     # run_git_command 的只读子命令白名单。grep/remote/reflog 带参数就能执行命令或改写仓库
     # （grep -O、remote add、reflog expire），搜索改用 search_code。
@@ -1132,15 +1226,15 @@ class GitTools:
         readonly_commands = self._READONLY_COMMANDS
 
         if not args or not all(isinstance(a, str) for a in args):
-            return {"error": "args 必须是非空的字符串列表"}
+            return {"error": "args 必须是非空的字符串列表", "success": False}
         if args[0] not in readonly_commands:
-            return {"error": f"不允许的命令: {args[0]}，仅支持只读命令: {', '.join(sorted(readonly_commands))}。搜索代码请用 search_code"}
+            return {"error": f"不允许的命令: {args[0]}，仅支持只读命令: {', '.join(sorted(readonly_commands))}。搜索代码请用 search_code", "success": False}
 
         denied = self._find_denied_git_arg(args)
         if denied:
             # 只记命令名和参数名，参数值可能是攻击者给的路径或命令
             logger.warning(f"run_git_command 拒绝参数: command={args[0]}, denied={denied}")
-            return {"error": f"不允许的参数: {denied}（会执行命令、改写仓库、写文件或读取仓库外文件），请去掉它换用其它写法"}
+            return {"error": f"不允许的参数: {denied}（会执行命令、改写仓库、写文件或读取仓库外文件），请去掉它换用其它写法", "success": False}
 
         # 修正常见的参数冲突：-L 与 --follow 不兼容
         # git log -L <start>,<end>:<file> 本身就会追踪行的历史，不需要 --follow
@@ -1158,11 +1252,32 @@ class GitTools:
                 "lines": len(output.splitlines())
             }
         except subprocess.CalledProcessError as e:
-            logger.error(f"run_git_command 失败: {' '.join(args)}, stderr={e.stderr}")
-            return {"error": f"命令执行失败: {e.stderr}", "command": ' '.join(args)}
+            # AI 传入不存在的 ref/path 是预期内的失败，用 warning 而非 error
+            stderr = e.stderr or ""
+            if "unknown revision" in stderr or "ambiguous argument" in stderr:
+                # 尝试解析命令中的 ref 参数，给出友好提示
+                ref_candidate = None
+                # 对于 log/show/diff 等命令，第一个非选项参数通常是 ref
+                for arg in args[1:]:
+                    if not arg.startswith('-') and arg != '--':
+                        ref_candidate = arg
+                        break
+
+                error_msg = f"命令执行失败: {stderr}"
+                if ref_candidate:
+                    similar = self._find_similar_refs(ref_candidate)
+                    if similar:
+                        error_msg += f" 可能的分支/tag: {', '.join(similar)}。"
+                    error_msg += " 请用 list_refs 工具查看所有可用分支"
+
+                logger.warning(f"run_git_command ref 不存在: {' '.join(args)}")
+                return {"error": error_msg, "command": ' '.join(args), "success": False}
+
+            logger.warning(f"run_git_command 失败: {' '.join(args)}, stderr={stderr}")
+            return {"error": f"命令执行失败: {stderr}", "command": ' '.join(args), "success": False}
         except Exception as e:
-            logger.error(f"run_git_command 异常: {e}")
-            return {"error": str(e), "command": ' '.join(args)}
+            logger.warning(f"run_git_command 异常: {e}")
+            return {"error": str(e), "command": ' '.join(args), "success": False}
 
     def fetch_updates(self) -> bool:
         """
