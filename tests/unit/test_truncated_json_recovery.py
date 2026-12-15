@@ -127,7 +127,7 @@ def test_system_prompt_limits_reason_length():
 
 
 def test_safety_max_tokens_has_headroom():
-    """哨兵：安全判定的 max_tokens 不得退回 200（截断概率显著升高）"""
+    """哨兵：安全判定的 max_tokens 不得退回 200/300/1024（thinking 也可能占用，截断概率显著升高）"""
     import pathlib
     src = (pathlib.Path(__file__).resolve().parents[2]
            / "src" / "ai_assistant" / "providers" / "anthropic_provider.py")
@@ -136,4 +136,6 @@ def test_safety_max_tokens_has_headroom():
     end = text.index("\n    def ", start + 10)
     body = text[start:end]
     assert "max_tokens=200," not in body, "安全判定的 max_tokens 退回 200，截断 fail-open 风险回归"
-    assert "max_tokens=300," in body
+    assert "max_tokens=300," not in body, "安全判定的 max_tokens 退回 300，thinking 占满预算后截断 fail-open 风险回归"
+    assert "max_tokens=1024," not in body, "安全判定的 max_tokens 退回 1024，thinking 占满预算后截断 fail-open 风险回归"
+    assert "max_tokens=4096," in body

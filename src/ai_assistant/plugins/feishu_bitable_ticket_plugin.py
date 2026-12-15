@@ -145,7 +145,8 @@ class FeishuBitableTicketPlugin(TicketPluginBase):
             text = ai_provider._call_subcall(
                 system_prompt=system_prompt,
                 messages=messages,
-                max_tokens=500,
+                # 4096 而非 500：Compatibility 端点（如 DeepSeek）的 thinking tokens 也计入 max_tokens
+                max_tokens=4096,
                 subcall="ticket_field_extraction",
                 model=getattr(ai_provider, 'secondary_model', None),
             )

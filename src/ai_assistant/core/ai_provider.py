@@ -466,14 +466,31 @@ def resolve_subcall_timeout(secondary_config: Optional[Dict[str, Any]]) -> float
     return value if value > 0 else float(DEFAULT_SUBCALL_TIMEOUT)
 
 
-def log_subcall_timing(subcall: str, model: str, elapsed_ms: int, ok: bool, error: str = "") -> None:
+def log_subcall_timing(
+    subcall: str,
+    model: str,
+    elapsed_ms: int,
+    ok: bool,
+    error: str = "",
+    error_detail: str = "",
+) -> None:
     """
-    子调用耗时日志：只打元信息（subcall/实际模型/耗时/成败/异常类型），不打用户原文。
+    子调用耗时日志：只打元信息（subcall/实际模型/耗时/成败/异常类型/异常摘要），
+    不打用户原文。
 
-    error 只应传异常类名（如 APITimeoutError），不要传 str(e)——上游报文可能回显用户提问。
+    error 只应传异常类名（如 APITimeoutError）。
+    error_detail 传异常消息摘要（推荐 exception_chain_summary(e)，已压成单行并限长），
+    不要直接传未经处理的 str(e) 全文——上游报文可能回显用户提问。
+    本函数内部再用 summarize_text 做二次摘要，防止超长/多行内容刷屏。
     """
     status = "ok" if ok else f"failed({error or 'unknown'})"
-    logger.info(f"子调用耗时: subcall={subcall}, model={model}, elapsed_ms={elapsed_ms}, result={status}")
+    detail_part = ""
+    if not ok and error_detail:
+        detail_part = f", error_detail={summarize_text(error_detail, label='error')}"
+    logger.info(
+        f"子调用耗时: subcall={subcall}, model={model}, elapsed_ms={elapsed_ms}, "
+        f"result={status}{detail_part}"
+    )
 
 
 # 图片占位文本：OpenAI 兼容网关背后的模型不保证支持视觉输入，直接塞

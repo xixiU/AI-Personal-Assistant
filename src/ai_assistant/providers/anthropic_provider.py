@@ -1531,7 +1531,8 @@ class AnthropicProvider(AIProvider):
         Args:
             system_prompt: system prompt（钉死角色与输出契约）
             messages: 由 build_*_messages 构造的消息列表
-            max_tokens: 输出上限（结构化输出不需要大值，顺手掐断长篇解释）
+            max_tokens: 输出上限；注意带 thinking 的兼容端点（如 DeepSeek）thinking tokens
+                也计入该上限，需留足余量，否则响应可能只有 thinking 块没有 text
             subcall: 子调用标识（仅用于日志）
             model: 使用的模型（None 则用 self.model）
 
@@ -1564,12 +1565,20 @@ class AnthropicProvider(AIProvider):
                 f"子调用二级模型失败，回退主模型重试 1 次: request_id={get_trace_id()}, "
                 f"subcall={subcall}, fallback_from={use_model}, fallback_to={self.model}, "
                 f"error={type(e).__name__}, target_base_url={client_base_url_for_log(use_client)}, "
+                f"error_message={summarize_text(str(e), label='error')}, "
                 f"error_chain={exception_chain_summary(e)}"
             )
             return self._subcall_once(
                 self.client, self.model, float(self.timeout),
                 system_prompt, messages, max_tokens, subcall,
             )
+
+    @staticmethod
+    def _subcall_err_detail(err: BaseException) -> str:
+        """子调用失败摘要：ValueError（本地构造的解析/空响应错误）带消息，其余仍只给类型/status/id。"""
+        if isinstance(err, ValueError):
+            return exception_chain_summary(err)
+        return AnthropicProvider._err_brief(err)
 
     @staticmethod
     def _is_fallback_worthy(error: Exception) -> bool:
@@ -1610,15 +1619,42 @@ class AnthropicProvider(AIProvider):
                 messages=messages,
                 system=system_prompt,
             )
-            if not response.content:
-                raise ValueError(f"API 返回空 content: subcall={subcall}")
+            content_blocks = list(getattr(response, "content", None) or [])
+            stop_reason = getattr(response, "stop_reason", None)
+            usage = getattr(response, "usage", None)
+            output_tokens = getattr(usage, "output_tokens", None)
+            if not content_blocks:
+                raise ValueError(
+                    f"API 返回空 content: stop_reason={stop_reason}, max_tokens={max_tokens}, "
+                    f"output_tokens={output_tokens}, model={model}, subcall={subcall}"
+                )
 
-            # 过滤掉 ThinkingBlock，只保留 TextBlock
-            # Claude 5.5 启用 thinking 时，content 第一个元素可能是 ThinkingBlock
-            text_blocks = [block for block in response.content if hasattr(block, 'text')]
+            # 过滤掉 ThinkingBlock，收集非空 TextBlock。
+            # Claude 5.5 / DeepSeek 启用 thinking 时，content 第一个元素可能是 ThinkingBlock；
+            # thinking tokens 也计入 max_tokens，预算不够时会只返回 thinking、没有 text。
+            text_parts: List[str] = []
+            block_types: List[str] = []
+            thinking_chars = 0
+            for block in content_blocks:
+                block_type = getattr(block, "type", None)
+                block_types.append(
+                    block_type if isinstance(block_type, str) else type(block).__name__
+                )
+                thinking = getattr(block, "thinking", None)
+                if isinstance(thinking, str):
+                    thinking_chars += len(thinking)
+                text = getattr(block, "text", None)
+                if isinstance(text, str) and text.strip():
+                    text_parts.append(text)
 
-            if not text_blocks:
-                raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
+            if not text_parts:
+                raise ValueError(
+                    f"API 响应无非空 TextBlock（可能 thinking 耗尽输出预算）: "
+                    f"stop_reason={stop_reason}, block_types={block_types}, "
+                    f"thinking_chars={thinking_chars}, output_tokens={output_tokens}, "
+                    f"max_tokens={max_tokens}, model={model}, subcall={subcall}"
+                )
+            text = "".join(text_parts)
         except Exception as e:
             if is_connection_error(e):
                 # 1ms 即失败说明请求多半没发出去（代理/DNS/TLS/证书/SDK 本地参数），
@@ -1632,11 +1668,14 @@ class AnthropicProvider(AIProvider):
                     f"error_chain={exception_chain_summary(e)}, "
                     f"proxy_env={proxy_env_snapshot()}"
                 )
-            log_subcall_timing(subcall, model, int((time.time() - started) * 1000), False, type(e).__name__)
+            log_subcall_timing(
+                subcall, model, int((time.time() - started) * 1000), False,
+                type(e).__name__, exception_chain_summary(e),
+            )
             raise
 
         log_subcall_timing(subcall, model, int((time.time() - started) * 1000), True)
-        return text_blocks[0].text
+        return text
 
     def _call_relevance_subcall(
         self,
@@ -1661,7 +1700,9 @@ class AnthropicProvider(AIProvider):
         return self._call_subcall(
             system_prompt=system_prompt,
             messages=messages,
-            max_tokens=100,  # 判定输出很短，只需要 {"related": [1, 3]}
+            # 4096 而非 100：Compatibility 端点（如 DeepSeek）的 thinking tokens 也计入
+            # max_tokens，100 会被 thinking 吃光，响应只剩 thinking 块没有 text。
+            max_tokens=4096,
             subcall="recent_history_relevance",
             model=model,
         )
@@ -1683,7 +1724,8 @@ class AnthropicProvider(AIProvider):
             text = self._call_subcall(
                 system_prompt=_KEYWORD_EXTRACTION_SYSTEM_PROMPT,
                 messages=build_keyword_extraction_messages(query_text),
-                max_tokens=200,
+                # 4096 而非 200：thinking tokens 也计入 max_tokens，避免 thinking 吃光预算
+                max_tokens=4096,
                 subcall="keyword_extraction",
                 model=self.secondary_model,
             )
@@ -1696,7 +1738,7 @@ class AnthropicProvider(AIProvider):
             )
             return result
         except Exception as e:
-            log_subcall_degraded("keyword_extraction", f"API 调用失败，返回降级值: {self._err_brief(e)}", "", query_text[:50])
+            log_subcall_degraded("keyword_extraction", f"API 调用失败，返回降级值: {self._subcall_err_detail(e)}", "", query_text[:50])
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
@@ -1718,10 +1760,11 @@ class AnthropicProvider(AIProvider):
             text = self._call_subcall(
                 system_prompt=_PROMPT_SAFETY_SYSTEM_PROMPT,
                 messages=build_prompt_safety_messages(query_text),
-                # 300 而非 200：判定为攻击时 reason 偏长，撞上限会让 JSON 截断、
-                # 解析失败后 fail-open 放行真实攻击。system prompt 已限 reason 30 字，
+                # 4096 而非 200/300：判定为攻击时 reason 偏长，且 Compatibility 端点
+                # （如 DeepSeek）的 thinking tokens 也计入 max_tokens；撞上限会让 JSON
+                # 截断、解析失败后 fail-open 放行真实攻击。system prompt 已限 reason 30 字，
                 # 这里留出余量做第二道保险（截断仍可由 _close_truncated_json 兜底）。
-                max_tokens=300,
+                max_tokens=4096,
                 subcall="prompt_safety",
                 model=self.secondary_model,
             )
@@ -1735,17 +1778,8 @@ class AnthropicProvider(AIProvider):
                 )
             return result
         except Exception as e:
-            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._err_brief(e)}", "", query_text[:50])
-            return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
-            if result.is_attack:
-                logger.info(
-                    f"Claude 安全判定: attack={result.is_attack}, type={result.attack_type}, "
-                    f"query='{query_text[:50]}'"
-                )
-            return result
-        except Exception as e:
             # fail-open：判定链路异常不阻断正常用户
-            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._err_brief(e)}", "", query_text[:50])
+            log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._subcall_err_detail(e)}", "", query_text[:50])
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
 
     @staticmethod
@@ -3765,7 +3799,8 @@ class AnthropicProvider(AIProvider):
             result_text = self._call_subcall(
                 system_prompt=system_prompt,
                 messages=messages,
-                max_tokens=512,
+                # thinking tokens 也计入 max_tokens（Compatibility 端点如 DeepSeek）
+                max_tokens=4096,
                 subcall="rag_answer_quality",
                 model=self.secondary_model,
             )
@@ -4209,7 +4244,9 @@ class AnthropicProvider(AIProvider):
             text = self._call_subcall(
                 system_prompt=_DOC_FILTER_SYSTEM_PROMPT,
                 messages=build_doc_filter_messages(query, candidates),
-                max_tokens=120,
+                # 4096 而非 120：thinking tokens 也计入 max_tokens，120 会被 thinking 吃光，
+                # 响应只剩 thinking 块没有 text（曾导致每次 doc_title_filter 都 ValueError 回退）
+                max_tokens=4096,
                 subcall="doc_title_filter",
                 model=self.secondary_model,
             )
@@ -4228,6 +4265,6 @@ class AnthropicProvider(AIProvider):
                 )
             return selected_indices
         except Exception as e:
-            log_subcall_degraded("doc_title_filter", f"API 调用失败: {self._err_brief(e)}", "", query[:50])
+            log_subcall_degraded("doc_title_filter", f"API 调用失败: {self._subcall_err_detail(e)}", "", query[:50])
             return []
 
