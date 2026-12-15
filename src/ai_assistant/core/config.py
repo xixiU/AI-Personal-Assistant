@@ -4,6 +4,16 @@ import yaml
 from pathlib import Path
 
 
+def _strip_config_str(value: Any) -> Any:
+    """去除 YAML 字符串值首尾空白。
+
+    现场踩坑：base_url 写成 " https://api.deepseek.com/anthropic"（前导空格），
+    httpx 解析成无 scheme 的相对 URL，发请求时 1ms 本地抛 UnsupportedProtocol，
+    被 SDK 包装成 APIConnectionError，但 curl 手输干净 URL 完全正常。
+    """
+    return value.strip() if isinstance(value, str) else value
+
+
 @dataclass
 class RepositoryConfig:
     """单个仓库配置"""
@@ -236,17 +246,25 @@ class Config:
         if "ai" in data:
             if "primary" in data["ai"]:
                 primary = data["ai"]["primary"]
-                config.ai_primary_provider = primary.get("provider", config.ai_primary_provider)
-                config.ai_primary_base_url = primary.get("base_url", config.ai_primary_base_url)
-                config.ai_primary_api_key = primary.get("api_key", config.ai_primary_api_key)
-                config.ai_primary_model = primary.get("model", config.ai_primary_model)
+                config.ai_primary_provider = _strip_config_str(
+                    primary.get("provider", config.ai_primary_provider))
+                config.ai_primary_base_url = _strip_config_str(
+                    primary.get("base_url", config.ai_primary_base_url))
+                config.ai_primary_api_key = _strip_config_str(
+                    primary.get("api_key", config.ai_primary_api_key))
+                config.ai_primary_model = _strip_config_str(
+                    primary.get("model", config.ai_primary_model))
 
             if "secondary" in data["ai"]:
                 secondary = data["ai"]["secondary"]
-                config.ai_secondary_provider = secondary.get("provider", config.ai_secondary_provider)
-                config.ai_secondary_base_url = secondary.get("base_url", config.ai_secondary_base_url)
-                config.ai_secondary_api_key = secondary.get("api_key", config.ai_secondary_api_key)
-                config.ai_secondary_model = secondary.get("model", config.ai_secondary_model)
+                config.ai_secondary_provider = _strip_config_str(
+                    secondary.get("provider", config.ai_secondary_provider))
+                config.ai_secondary_base_url = _strip_config_str(
+                    secondary.get("base_url", config.ai_secondary_base_url))
+                config.ai_secondary_api_key = _strip_config_str(
+                    secondary.get("api_key", config.ai_secondary_api_key))
+                config.ai_secondary_model = _strip_config_str(
+                    secondary.get("model", config.ai_secondary_model))
                 config.ai_secondary_timeout = secondary.get("timeout", config.ai_secondary_timeout)
                 config.ai_secondary_subcall_timeout = (
                     secondary.get("subcall_timeout") or config.ai_secondary_subcall_timeout

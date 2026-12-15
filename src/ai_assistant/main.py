@@ -50,10 +50,12 @@ class AIAssistant:
 
         # 禁用代理（如果配置了）
         if self.config.system_disable_proxy:
-            os.environ['HTTP_PROXY'] = ''
-            os.environ['HTTPS_PROXY'] = ''
-            os.environ['http_proxy'] = ''
-            os.environ['https_proxy'] = ''
+            # 必须连 ALL_PROXY/all_proxy 一起清：httpx 的 get_environment_proxies()
+            # 同时读 http/https/all 三种 scheme，只清 HTTP(S)_PROXY 会漏掉 socks/全局
+            # 代理；容器内表现为请求 1ms 内 APIConnectionError（socksio 缺失或代理拒绝）。
+            for _proxy_key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                               "http_proxy", "https_proxy", "all_proxy"):
+                os.environ.pop(_proxy_key, None)
             logger.info("System proxy disabled")
 
         # 初始化日志

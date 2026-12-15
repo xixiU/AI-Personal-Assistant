@@ -60,7 +60,9 @@ ai:
 
   # 二级模型配置（用于简单判定和文档查找，可选）
   # 用途：关键词提取、分类、文档过滤、质量评估、安全判定等简单任务
-  # 可配置更快更便宜的模型如 DeepSeek-V4.1-Flash
+  # 可配置更快更便宜的模型；如 DeepSeek 官方 Anthropic 兼容端点
+  # （base_url: https://api.deepseek.com/anthropic）的模型 ID 是 deepseek-flash
+  # 或 deepseek-v4-pro，不能写版本展示名 DeepSeek-V4.1-Flash（会返回 400）
   # 留空则所有调用走主模型；provider/base_url/api_key 留空时继承主模型
   secondary:
     provider: ""           # 留空继承主模型 provider

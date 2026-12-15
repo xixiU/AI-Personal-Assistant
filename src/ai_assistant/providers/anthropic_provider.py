@@ -11,6 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from loguru import logger
 import anthropic
 import json
+import os
 import re
 import time
 import uuid
@@ -818,6 +819,93 @@ def sanitize_for_secondary(api_kwargs: Dict[str, Any]) -> Tuple[Dict[str, Any], 
     return new_kwargs, stats
 
 
+# ============================================================================
+# 连接失败诊断（APIConnectionError 只带 "Connection error."，定位不了原因）
+# ============================================================================
+#
+# 现场问题：二级模型配 DeepSeek 官方 Anthropic 端点，子调用 1ms 就失败，
+# 日志只有 result=failed(APIConnectionError)，看不到目标 base_url、底层原因
+# （DNS / TLS / 代理 / SOCKS），宿主 curl 又能通，无从下手。
+# 这里只补充排查元信息，不改请求路径：
+#   - 目标 base_url（确认二级 client 没复用/继承错主模型地址）
+#   - 异常链（__cause__/__context__，如 ConnectError / SSLError / ProxyError）
+#   - 代理环境变量状态（凭据已遮蔽；只列 *_proxy，不回显其它 env）
+# 禁止回显 api_key：本模块任何诊断日志都不接收 api_key 参数。
+
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+    "http_proxy", "https_proxy", "all_proxy",
+)
+_DIAG_MSG_MAX_CHARS = 300
+
+
+def normalize_base_url(url: Any) -> Optional[str]:
+    """去首尾空白；空串按未配置处理。
+
+    配置里拷贝 URL 常带前导空格/换行，httpx 会把它当相对 URL，发请求时在本地
+    1ms 抛 UnsupportedProtocol，被 SDK 包成 APIConnectionError（curl 手输干净
+    URL 则完全正常，极易误判为网络问题）。
+    """
+    if url is None:
+        return None
+    text = str(url).strip()
+    return text or None
+
+
+def _mask_proxy_credential(value: str) -> str:
+    """遮蔽代理 URL 里的 user:password@，避免代理凭据落日志。"""
+    return re.sub(r"(?i)(://)[^/@\s]+@", r"\1***@", value)
+
+
+def proxy_env_snapshot() -> str:
+    """返回当前代理环境变量摘要（凭据已遮蔽）；未设置时返回 'none'。"""
+    parts = []
+    for key in _PROXY_ENV_KEYS:
+        value = os.environ.get(key)
+        if value:
+            masked = _mask_proxy_credential(value)
+            if len(masked) > 120:
+                masked = masked[:120] + "…"
+            parts.append(f"{key}={masked}")
+    return ", ".join(parts) if parts else "none"
+
+
+def exception_chain_summary(error: BaseException, max_depth: int = 5) -> str:
+    """把异常与其底层原因（__cause__ / __context__）压成单行摘要。"""
+    parts: List[str] = []
+    seen = set()
+    cur: Optional[BaseException] = error
+    while cur is not None and len(parts) < max_depth and id(cur) not in seen:
+        seen.add(id(cur))
+        msg = str(cur).replace("\r", " ").replace("\n", " ").strip()
+        if len(msg) > _DIAG_MSG_MAX_CHARS:
+            msg = msg[:_DIAG_MSG_MAX_CHARS] + "…"
+        parts.append(f"{type(cur).__name__}: {msg}" if msg else type(cur).__name__)
+        cur = cur.__cause__ or cur.__context__
+    return " <- ".join(parts)
+
+
+def client_base_url_for_log(client: Any) -> str:
+    """安全取 client.base_url 用于日志（日志辅助函数不允许抛异常）。"""
+    try:
+        url = getattr(client, "base_url", None)
+        if url is None:
+            return "-"
+        text = str(url)
+        return text if len(text) <= 200 else text[:200] + "…"
+    except Exception as exc:
+        # 诊断日志绝不能反过来打断主流程
+        return f"<unavailable:{type(exc).__name__}>"
+
+
+def is_connection_error(error: BaseException) -> bool:
+    """是否为 SDK 连接错误（桩环境异常属性可能不是类，按非连接错误处理）。"""
+    try:
+        return isinstance(error, anthropic.APIConnectionError)
+    except TypeError:
+        return False
+
+
 class AnthropicProvider(AIProvider):
     """Anthropic Claude Provider"""
 
@@ -841,6 +929,14 @@ class AnthropicProvider(AIProvider):
             secondary_config: 二级模型配置字典（可选），包含 provider/base_url/api_key/model/timeout
         """
         super().__init__()
+        raw_base_url = base_url
+        base_url = normalize_base_url(base_url)
+        if isinstance(raw_base_url, str) and raw_base_url.strip() and raw_base_url != base_url:
+            logger.warning(f"主模型 base_url 含首尾空白，已自动去除: {raw_base_url!r}")
+        if base_url and not base_url.startswith(("http://", "https://")):
+            logger.error(f"主模型 base_url 非法（缺少 http:// 或 https:// 协议前缀）: {base_url!r}")
+        if isinstance(api_key, str):
+            api_key = api_key.strip()
         self.model = model
         self.timeout = timeout
         self.feedback_manager = feedback_manager
@@ -860,11 +956,16 @@ class AnthropicProvider(AIProvider):
             logger.info(f"使用自定义 base_url: {base_url}")
 
         self.client = anthropic.Anthropic(**client_kwargs)
-        logger.info(f"Anthropic Provider 初始化: model={model}, base_url={base_url or '默认'}")
+        logger.info(
+            f"Anthropic Provider 初始化: model={model}, base_url={base_url or '默认'}, "
+            f"proxy_env={proxy_env_snapshot()}"
+        )
 
         # 初始化二级模型
         self.secondary_client: Optional[anthropic.Anthropic] = None
         self.secondary_model: Optional[str] = None
+        # 记录二级实际使用的 base_url，连接失败诊断时不用猜是不是继承错了
+        self.secondary_base_url: str = ""
         # 二级模型做主回答回退时用的超时（复用主 client 时也要用二级自己的 timeout）
         self.secondary_timeout: float = float(timeout)
         # 子调用单次超时：与是否配了二级模型无关，主模型兜底的子调用同样受它约束
@@ -875,16 +976,32 @@ class AnthropicProvider(AIProvider):
             if sec_model:
                 # 继承主模型配置（留空时）
                 sec_provider = secondary_config.get("provider") or "anthropic"
-                sec_base_url = secondary_config.get("base_url") or base_url
-                sec_api_key = secondary_config.get("api_key") or api_key
+                raw_sec_base_url = secondary_config.get("base_url")
+                sec_base_url = normalize_base_url(raw_sec_base_url) or base_url
+                if (isinstance(raw_sec_base_url, str) and raw_sec_base_url.strip()
+                        and raw_sec_base_url != sec_base_url):
+                    logger.warning(f"二级模型 base_url 含首尾空白，已自动去除: {raw_sec_base_url!r}")
+                if sec_base_url and not sec_base_url.startswith(("http://", "https://")):
+                    logger.error(
+                        f"二级模型 base_url 非法（缺少 http:// 或 https:// 协议前缀）: {sec_base_url!r}"
+                    )
+                sec_api_key = (secondary_config.get("api_key") or "").strip() or api_key
                 sec_timeout = secondary_config.get("timeout") or timeout
                 self.secondary_timeout = float(sec_timeout)
 
-                # 判断是否与主模型相同
-                if sec_provider == "anthropic" and sec_base_url == base_url:
+                # 判断是否与主模型相同：
+                # 必须端点 + api_key 都一致才能复用主 client。只比 base_url 会吞掉
+                # 二级自己的 api_key，请求会带着主模型的 key 发往同一端点（401/鉴权串号）。
+                same_endpoint = (
+                    str(sec_base_url or "").strip().rstrip("/")
+                    == str(base_url or "").strip().rstrip("/")
+                )
+                same_api_key = (sec_api_key or "") == (api_key or "")
+                if sec_provider == "anthropic" and same_endpoint and same_api_key:
                     # 复用主模型 client
                     self.secondary_client = self.client
                     self.secondary_model = sec_model
+                    self.secondary_base_url = sec_base_url or base_url or ""
                     logger.info(f"二级模型复用主 client: model={sec_model}")
                 elif sec_provider == "anthropic":
                     # 单独实例化 Anthropic client
@@ -893,7 +1010,12 @@ class AnthropicProvider(AIProvider):
                         sec_client_kwargs["base_url"] = sec_base_url
                     self.secondary_client = anthropic.Anthropic(**sec_client_kwargs)
                     self.secondary_model = sec_model
-                    logger.info(f"二级模型单独实例化: provider={sec_provider}, model={sec_model}, base_url={sec_base_url or '默认'}")
+                    self.secondary_base_url = sec_base_url or ""
+                    logger.info(
+                        f"二级模型单独实例化: provider={sec_provider}, model={sec_model}, "
+                        f"base_url={sec_base_url or '默认'}, timeout={sec_timeout}, "
+                        f"proxy_env={proxy_env_snapshot()}"
+                    )
                 else:
                     # 跨 provider 类型不支持
                     logger.warning(f"二级模型 provider={sec_provider} 与主模型不同，跨类型不支持，二级模型不可用")
@@ -1056,6 +1178,9 @@ class AnthropicProvider(AIProvider):
                 f"secondary_error={type(sec_error).__name__}, "
                 f"secondary_status={getattr(sec_error, 'status_code', '-')}, "
                 f"upstream_request_id={getattr(sec_error, 'request_id', None) or '-'}, "
+                f"secondary_base_url={client_base_url_for_log(self.secondary_client)}, "
+                f"secondary_error_detail={exception_chain_summary(sec_error)}, "
+                f"proxy_env={proxy_env_snapshot()}, "
                 f"elapsed_ms={int((time.time() - started) * 1000)}"
             )
             raise primary_error from sec_error
@@ -1438,7 +1563,8 @@ class AnthropicProvider(AIProvider):
             logger.warning(
                 f"子调用二级模型失败，回退主模型重试 1 次: request_id={get_trace_id()}, "
                 f"subcall={subcall}, fallback_from={use_model}, fallback_to={self.model}, "
-                f"error={type(e).__name__}"
+                f"error={type(e).__name__}, target_base_url={client_base_url_for_log(use_client)}, "
+                f"error_chain={exception_chain_summary(e)}"
             )
             return self._subcall_once(
                 self.client, self.model, float(self.timeout),
@@ -1494,6 +1620,18 @@ class AnthropicProvider(AIProvider):
             if not text_blocks:
                 raise ValueError(f"API 返回的 content 中没有 TextBlock: subcall={subcall}")
         except Exception as e:
+            if is_connection_error(e):
+                # 1ms 即失败说明请求多半没发出去（代理/DNS/TLS/证书/SDK 本地参数），
+                # 只打异常类名无从定位，这里补目标地址 + 异常链 + 代理环境（已脱敏）。
+                from ai_assistant.core.trace_context import get_trace_id
+                logger.warning(
+                    f"子调用连接失败诊断: request_id={get_trace_id()}, subcall={subcall}, "
+                    f"model={model}, timeout={timeout}, "
+                    f"elapsed_ms={int((time.time() - started) * 1000)}, "
+                    f"base_url={client_base_url_for_log(client)}, "
+                    f"error_chain={exception_chain_summary(e)}, "
+                    f"proxy_env={proxy_env_snapshot()}"
+                )
             log_subcall_timing(subcall, model, int((time.time() - started) * 1000), False, type(e).__name__)
             raise
 
@@ -2347,6 +2485,8 @@ class AnthropicProvider(AIProvider):
         body_retry_budget = 2
         # 裁剪自救被拒的原因，会带进最终告警（为空表示没走到那一步）
         trim_reject_reason = None
+        # 空回复重试标记：最终轮 end_turn 但无非空 text block 时，追加 user 提示重试一次
+        empty_reply_retried = False
 
         while True:
             round_num += 1
@@ -2432,6 +2572,12 @@ class AnthropicProvider(AIProvider):
                 for note in collect_notes:
                     logger.warning(f"第 {round_num} 轮响应内容异常: {note}")
 
+                # 在补占位前先判断是否有实际内容（用于空回复重试检测）
+                has_real_content = any(
+                    isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()
+                    for b in assistant_content
+                )
+
                 # 将 assistant 消息加入对话历史。
                 # content 为空数组会被上游以 400 拒绝，所以必须兜一个占位 text：
                 # 模型可能只回了一个空 text block（已被上面剔除），若原样 append
@@ -2447,10 +2593,36 @@ class AnthropicProvider(AIProvider):
 
                 # 如果没有工具调用,返回最终文本
                 if response.stop_reason == "end_turn" or not tool_uses:
+                    # 从 assistant_content（已过滤）提取最终文本，只取 type="text" 的块
+                    # （thinking block 没有 text 字段，hasattr 返回 False，不会泄露）
                     final_text = ""
-                    for block in response.content:
-                        if hasattr(block, 'text'):
-                            final_text += block.text
+                    for block in assistant_content:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            text = block.get("text", "")
+                            if text and text != "（本轮无输出）":
+                                final_text += text
+
+                    # 空回复重试：最终轮无非空 text，且未重试过，追加 user 提示重试一次
+                    if not has_real_content and not empty_reply_retried and not tool_uses:
+                        from ai_assistant.core.trace_context import get_trace_id
+                        # 记录空回复诊断信息（供应商问题排查）
+                        block_types = [getattr(b, "type", "?") for b in (response.content or [])]
+                        logger.warning(
+                            f"空回复检测: request_id={get_trace_id()}, round={round_num}, "
+                            f"stop_reason={response.stop_reason}, "
+                            f"tokens(in:{response.usage.input_tokens},out:{response.usage.output_tokens}), "
+                            f"block_types={block_types}, model={getattr(response, 'model', None) or self.model}, "
+                            f"已追加 user 提示重试一次"
+                        )
+                        empty_reply_retried = True
+                        # 追加 user 提示（占位 assistant 消息已在上面 append，这里直接加 user）
+                        api_messages.append({
+                            "role": "user",
+                            "content": "请根据以上工具调用结果，给出你的分析结论。"
+                        })
+                        # 继续循环（不返回），进入下一轮重试
+                        continue
+
                     logger.info(f"Agentic 完成: 总轮数={round_num}, 最终回复={len(final_text)}字符, preview={final_text[:100]!r}")
 
                     # 构建 metadata（Agentic 模式）；model_used 取实际回复的模型（回退时为二级模型）
@@ -3002,6 +3174,7 @@ class AnthropicProvider(AIProvider):
         # 400 容错预算，语义同 Agentic 循环（见 _send_with_context_agentic）
         body_retry_budget = 2
         trim_reject_reason = None
+        empty_reply_retried = False
 
         while True:
             round_num += 1
@@ -3100,10 +3273,30 @@ class AnthropicProvider(AIProvider):
 
                 # 如果没有工具调用，返回最终文本
                 if response.stop_reason == "end_turn" or not tool_uses:
+                    # 从 assistant_content（已过滤）提取最终文本
                     final_text = ""
-                    for block in response.content:
-                        if hasattr(block, 'text'):
-                            final_text += block.text
+                    for block in assistant_content:
+                        if isinstance(block, dict) and block.get("type") == "text":
+                            final_text += block.get("text", "")
+
+                    # 空回复重试（同 Agentic 模式）
+                    if not final_text.strip() and not empty_reply_retried and not tool_uses:
+                        from ai_assistant.core.trace_context import get_trace_id
+                        block_types = [getattr(b, "type", "?") for b in (response.content or [])]
+                        logger.warning(
+                            f"空回复检测: request_id={get_trace_id()}, round={round_num}, "
+                            f"stop_reason={response.stop_reason}, "
+                            f"tokens(in:{response.usage.input_tokens},out:{response.usage.output_tokens}), "
+                            f"block_types={block_types}, model={getattr(response, 'model', None) or self.model}, "
+                            f"已追加 user 提示重试一次"
+                        )
+                        empty_reply_retried = True
+                        api_messages.append({
+                            "role": "user",
+                            "content": "请根据以上工具调用结果，给出你的分析结论。"
+                        })
+                        continue
+
                     logger.info(f"Operations 完成: 总轮数={round_num}, 最终回复={len(final_text)}字符, preview={final_text[:100]!r}")
 
                     # 构建 metadata（Operations 模式）；model_used 取实际回复的模型（回退时为二级模型）
