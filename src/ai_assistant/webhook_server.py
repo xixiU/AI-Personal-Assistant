@@ -6,6 +6,7 @@ Webhook 服务器
 import base64
 import binascii
 import hmac
+import json
 import queue
 import re
 from flask import Flask, request, jsonify, send_from_directory, Response
@@ -82,6 +83,13 @@ class WebhookServer:
         # 用于存储 API 相关组件
         self.user_manager = None
         self.chat_history_db = None
+
+        # 工单按钮配置（由 main.py 注入，默认禁用）
+        self.ticket_button_config = {
+            "enabled": False,
+            "text": "📋 提交工单",
+            "url": ""
+        }
 
         # ===== 始终注册：飞书 webhook 与健康检查（不受前端开关影响）=====
         self.app.add_url_rule(
@@ -262,6 +270,27 @@ class WebhookServer:
             logger.error(f"Error serving static file {filename}: {e}")
             return jsonify({"error": "File not found"}), 404
 
+    def _serve_html_with_ticket_config(self, filename: str) -> Response:
+        """
+        读取 HTML 文件并注入工单按钮配置到全局变量 window.__TICKET_BUTTON_CONFIG__
+
+        Args:
+            filename: HTML 文件名（相对于 static_dir）
+
+        Returns:
+            Flask Response
+        """
+        html_path = os.path.join(self.static_dir, filename)
+        with open(html_path, "r", encoding="utf-8") as f:
+            html = f.read()
+
+        # 注入配置脚本（在 </head> 前插入，确保 js 加载时可用）
+        config_json = json.dumps(self.ticket_button_config, ensure_ascii=False)
+        config_script = f"<script>window.__TICKET_BUTTON_CONFIG__ = {config_json};</script>\n"
+        html = html.replace("</head>", config_script + "</head>", 1)
+
+        return Response(html, mimetype="text/html")
+
     def serve_index(self):
         """返回聊天首页（需要登录）"""
         user, error_resp = self._check_login()
@@ -271,7 +300,7 @@ class WebhookServer:
             return redirect('/login')
 
         try:
-            return send_from_directory(self.static_dir, "index.html")
+            return self._serve_html_with_ticket_config("index.html")
         except Exception as e:
             logger.error(f"Error serving index.html: {e}")
             return jsonify({"error": "index.html not found"}), 404
@@ -292,7 +321,7 @@ class WebhookServer:
             return redirect('/login')
 
         try:
-            return send_from_directory(self.static_dir, "user-profile.html")
+            return self._serve_html_with_ticket_config("user-profile.html")
         except Exception as e:
             logger.error(f"Error serving user-profile.html: {e}")
             return jsonify({"error": "user-profile.html not found"}), 404
@@ -442,6 +471,21 @@ class WebhookServer:
             log_file_manager: LogFileManager 实例
         """
         self.log_file_manager = log_file_manager
+
+    def set_ticket_button_config(self, enabled: bool = False, text: str = "📋 提交工单", url: str = ""):
+        """
+        设置工单按钮配置（用于 Web 前端展示）
+
+        Args:
+            enabled: 是否启用工单按钮
+            text: 按钮文案
+            url: 点击后跳转的URL
+        """
+        self.ticket_button_config = {
+            "enabled": bool(enabled),
+            "text": text or "📋 提交工单",
+            "url": url or ""
+        }
 
     def handle_feishu_webhook(self):
         """

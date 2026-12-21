@@ -451,6 +451,17 @@ class AIAssistant:
             )
             self.webhook_server.set_feishu_adapter(feishu_adapter)
             self.webhook_server.set_event_queue(self.event_queue)
+            # 注入工单按钮配置（用于 Web 前端展示）
+            ticket_button_config = (
+                self.config.get_ticket_button_config()
+                if hasattr(self.config, 'get_ticket_button_config')
+                else {"enabled": False, "text": "📋 提交工单", "url": ""}
+            )
+            self.webhook_server.set_ticket_button_config(
+                enabled=ticket_button_config.get("enabled", False),
+                text=ticket_button_config.get("text", "📋 提交工单"),
+                url=ticket_button_config.get("url", "")
+            )
             # 注入 AI 组件用于 Web 聊天接口（仅在前端启用时实际生效）
             # 同时注入日志文件管理器：Web 端上传 .log/.zip 附件依赖它落地与读取，
             # 不注入时带 files 的请求会被明确拒绝（而非静默丢附件）。
@@ -2196,6 +2207,10 @@ class AIAssistant:
             doc_count = metadata.get("doc_count") if metadata else None
 
             # 带反馈按钮的卡片（message_id 仅用于触发按钮渲染，实际映射走 record_id）
+            ticket_button_config = (
+                self.config.get_ticket_button_config()
+                if hasattr(self.config, 'get_ticket_button_config') else None
+            )
             payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text,
                 message_id="placeholder",
@@ -2204,6 +2219,7 @@ class AIAssistant:
                 tool_rounds=tool_rounds,
                 doc_count=doc_count,
                 mode=mode,
+                ticket_button_config=ticket_button_config,
             )
             success, new_message_id = False, None
             if progress_message_id:

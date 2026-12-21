@@ -58,13 +58,14 @@ class FeishuMessageBuilder:
         })
         return self
 
-    def add_feedback_buttons(self, message_id: str = None, record_id: str = None) -> "FeishuMessageBuilder":
+    def add_feedback_buttons(self, message_id: str = None, record_id: str = None, ticket_button_config: Optional[Dict[str, Any]] = None) -> "FeishuMessageBuilder":
         """
-        添加反馈按钮（赞同/不准确/转工单）
+        添加反馈按钮（赞同/不准确/转工单/配置的工单URL按钮）
 
         Args:
             message_id: 消息 ID（已废弃，保留参数向后兼容）
             record_id: 对话历史记录 ID（用于转工单）
+            ticket_button_config: 工单按钮配置（enabled, text, url），用于添加跳转URL按钮
 
         Returns:
             self，支持链式调用
@@ -83,6 +84,15 @@ class FeishuMessageBuilder:
                 "value": {"feedback_type": "dislike"}
             }
         ]
+
+        # 配置的工单按钮（URL跳转，点击后在新窗口打开）
+        if ticket_button_config and ticket_button_config.get("enabled") and ticket_button_config.get("url"):
+            actions.append({
+                "tag": "button",
+                "text": {"tag": "plain_text", "content": ticket_button_config.get("text", "📋 提交工单")},
+                "type": "default",
+                "url": ticket_button_config["url"]
+            })
 
         # 如果提供了 record_id，添加"转工单"按钮
         if record_id:
@@ -244,6 +254,7 @@ class FeishuMessageBuilder:
         doc_count: Optional[int] = None,
         mode: Optional[str] = None,
         feedbacks: Optional[List[Dict[str, Any]]] = None,
+        ticket_button_config: Optional[Dict[str, Any]] = None,
     ) -> dict:
         """
         快捷方法：构建标准 AI 回复卡片
@@ -259,6 +270,7 @@ class FeishuMessageBuilder:
             doc_count: 阅读文档数量（RAG 模式）
             mode: 处理模式（"agentic" / "rag" / "standard"）
             feedbacks: 已有的反馈记录列表（每项包含 feedback_type、feedback_text、timestamp）
+            ticket_button_config: 工单按钮配置（enabled, text, url），用于添加跳转URL按钮
 
         Returns:
             可直接用于飞书 API 的 payload dict
@@ -301,7 +313,7 @@ class FeishuMessageBuilder:
 
         # 添加反馈按钮（如果提供了 message_id）
         if message_id:
-            builder.add_feedback_buttons(message_id, record_id)
+            builder.add_feedback_buttons(message_id, record_id, ticket_button_config)
 
         # 构建底部信息
         note_parts = [f"⏱️ 生成时间: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}"]

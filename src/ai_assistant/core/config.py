@@ -159,8 +159,8 @@ class Config:
     # 系统管理路径
     system_admin_path: str = "/admin"  # 管理员入口路径
 
-    # 工单插件配置
-    ticket_plugin: Optional[Dict[str, Any]] = None  # 工单插件配置（enabled, plugin_type, feishu_bitable 等）
+    # 工单配置（统一配置，支持简单模式和插件模式）
+    ticket_plugin: Optional[Dict[str, Any]] = None  # 工单配置（enabled, mode, simple, custom 等）
 
     # 近期历史关联配置（从 context 段读取）
     context_recent_history: Optional[Dict[str, Any]] = None  # 近期历史关联配置（enabled, time_window_minutes, max_candidates, max_inject_chars 等）
@@ -174,6 +174,42 @@ class Config:
                 "priority": 1,
                 "mode": "ui_automation"
             }]
+
+    def get_ticket_button_config(self) -> Dict[str, Any]:
+        """获取工单按钮配置字典
+
+        统一配置结构:
+            ticket_plugin:
+              enabled: true
+              mode: "simple"        # simple（URL 跳转）或 custom（插件）
+              simple:
+                text: "📋 提交工单"
+                url: "https://example.com/ticket"
+              custom:
+                plugin_type: "feishu_bitable"
+                config: {...}
+
+        - simple 模式：返回按钮文案和 URL，用于渲染跳转按钮
+        - custom 模式：由工单插件接管（通过"转工单"按钮 + record_id 触发），
+          不返回 URL 按钮
+        """
+        default = {"enabled": False, "text": "📋 提交工单", "url": ""}
+        tp = self.ticket_plugin
+        if not isinstance(tp, dict) or not tp.get("enabled", False):
+            return default
+
+        # 无 mode 默认为 custom（向后兼容旧插件配置）
+        if tp.get("mode", "custom") != "simple":
+            return default
+
+        simple = tp.get("simple") or {}
+        text = _strip_config_str(simple.get("text", "📋 提交工单")) or "📋 提交工单"
+        url = _strip_config_str(simple.get("url", "")) or ""
+        return {
+            "enabled": True,
+            "text": text,
+            "url": url,
+        }
 
     @classmethod
     def load(cls, config_path: str) -> "Config":
@@ -404,9 +440,40 @@ class Config:
         if "frontend_url" in data:
             config.frontend_url = data["frontend_url"]
 
-        # 解析工单插件配置
-        if "ticket_plugin" in data:
-            config.ticket_plugin = data["ticket_plugin"]
+        # 解析工单配置（统一配置：简单 URL 跳转 / 自定义插件）
+        tp = data.get("ticket_plugin")
+        tb = data.get("ticket_button")
+        if isinstance(tp, dict):
+            normalized = dict(tp)
+            # 未写 mode 时默认 custom（向后兼容旧的插件平铺配置）
+            normalized.setdefault("mode", "custom")
+            plugin_type = normalized.get("plugin_type")
+            if normalized["mode"] == "custom" and "custom" not in normalized and plugin_type:
+                # 旧的平铺插件格式：
+                # ticket_plugin: {enabled, plugin_type, feishu_bitable: {...}}
+                # 归一化为：{enabled, mode: custom, custom: {plugin_type, config}}
+                normalized["custom"] = {
+                    "plugin_type": plugin_type,
+                    "config": normalized.get(plugin_type) or {},
+                }
+            if isinstance(normalized.get("simple"), dict):
+                simple = dict(normalized["simple"])
+                simple["text"] = _strip_config_str(
+                    simple.get("text", "📋 提交工单")
+                )
+                simple["url"] = _strip_config_str(simple.get("url", ""))
+                normalized["simple"] = simple
+            config.ticket_plugin = normalized
+        elif isinstance(tb, dict):
+            # 向后兼容旧的 ticket_button 段 -> 归一化为 ticket_plugin simple 模式
+            config.ticket_plugin = {
+                "enabled": tb.get("enabled", False),
+                "mode": "simple",
+                "simple": {
+                    "text": _strip_config_str(tb.get("text", "📋 提交工单")),
+                    "url": _strip_config_str(tb.get("url", "")),
+                },
+            }
 
         # 解析系统配置中的 admin_path
         if "system" in data and "admin_path" in data["system"]:

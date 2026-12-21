@@ -988,6 +988,14 @@
             if (role === 'assistant' && recordId) {
                 const feedbackDiv = document.createElement('div');
                 feedbackDiv.className = 'message-feedback';
+
+                // 工单按钮配置（由后端注入到 window.__TICKET_BUTTON_CONFIG__）
+                const ticketConfig = window.__TICKET_BUTTON_CONFIG__ || {};
+                let ticketBtnHtml = '';
+                if (ticketConfig.enabled && ticketConfig.url) {
+                    ticketBtnHtml = `<button class="feedback-btn ticket-btn" data-ticket-url="${escapeHtml(ticketConfig.url)}">${escapeHtml(ticketConfig.text || '📋 提交工单')}</button>`;
+                }
+
                 feedbackDiv.innerHTML = `
                     <button class="feedback-btn like" data-record-id="${escapeHtml(recordId)}">
                         👍 赞同
@@ -995,6 +1003,7 @@
                     <button class="feedback-btn dislike" data-record-id="${escapeHtml(recordId)}">
                         👎 不准确
                     </button>
+                    ${ticketBtnHtml}
                     <span class="feedback-status"></span>
                 `;
                 body.appendChild(feedbackDiv);
@@ -1337,6 +1346,12 @@
                     btn.classList.remove('active');
                     btn.disabled = false;
                     statusEl.textContent = '';
+                }
+            } else if (e.target.classList.contains('ticket-btn')) {
+                // 点击工单按钮，在新窗口打开配置的URL
+                const url = e.target.dataset.ticketUrl;
+                if (url) {
+                    window.open(url, '_blank', 'noopener,noreferrer');
                 }
             } else if (e.target.classList.contains('dislike')) {
                 const recordId = e.target.dataset.recordId;

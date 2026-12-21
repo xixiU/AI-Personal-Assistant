@@ -104,22 +104,40 @@ class FeishuBotAdapter(IMAdapter):
                 logger.info("工单插件未配置")
                 return None
 
-            # 增加详细日志
-            logger.debug(f"工单插件配置读取成功: enabled={ticket_config.get('enabled')}, plugin_type={ticket_config.get('plugin_type')}")
+            # 统一配置：仅 custom 模式走插件加载；simple 模式为 URL 跳转
+            if ticket_config.get("mode", "custom") != "custom":
+                logger.info(f"工单模式为 {ticket_config.get('mode')}，无需加载插件")
+                return None
+
+            # 新结构：custom: {plugin_type, config}；兼容旧的平铺结构
+            custom = ticket_config.get("custom") or {}
+            plugin_type = custom.get("plugin_type") or ticket_config.get("plugin_type")
+            if not plugin_type:
+                logger.warning("工单插件配置缺少 plugin_type")
+                return None
+
+            plugin_config = dict(
+                custom.get("config") or ticket_config.get(plugin_type) or {}
+            )
+
+            logger.debug(f"工单插件配置读取成功: enabled={ticket_config.get('enabled')}, plugin_type={plugin_type}")
 
             # 加载插件
             from ai_assistant.plugins.ticket_plugin_loader import TicketPluginLoader
 
             # 注入飞书凭证（避免配置重复）
-            if ticket_config.get("plugin_type") == "feishu_bitable":
-                feishu_config = ticket_config.get("feishu_bitable", {})
-                feishu_config.setdefault("app_id", self.app_id)
-                feishu_config.setdefault("app_secret", self.app_secret)
-                feishu_config.setdefault("base_url", self.base_url)
-                ticket_config["feishu_bitable"] = feishu_config
+            if plugin_type == "feishu_bitable":
+                plugin_config.setdefault("app_id", self.app_id)
+                plugin_config.setdefault("app_secret", self.app_secret)
+                plugin_config.setdefault("base_url", self.base_url)
                 logger.debug(f"注入飞书凭证: app_id={self.app_id}, base_url={self.base_url}")
 
-            self._ticket_plugin = TicketPluginLoader.load_plugin(ticket_config)
+            loader_config = {
+                "enabled": ticket_config.get("enabled", False),
+                "plugin_type": plugin_type,
+                plugin_type: plugin_config,
+            }
+            self._ticket_plugin = TicketPluginLoader.load_plugin(loader_config)
             if self._ticket_plugin:
                 logger.info(f"工单插件加载成功: {self._ticket_plugin.get_name()}")
             else:
@@ -129,6 +147,15 @@ class FeishuBotAdapter(IMAdapter):
         except Exception as e:
             logger.error(f"加载工单插件失败: {e}", exc_info=True)
             return None
+
+    def _get_ticket_button_config(self) -> Dict[str, Any]:
+        """获取工单按钮配置（从 assistant.config 读取）"""
+        if not self.assistant or not hasattr(self.assistant, 'config'):
+            return {"enabled": False, "text": "📋 提交工单", "url": ""}
+        cfg = self.assistant.config
+        if hasattr(cfg, 'get_ticket_button_config'):
+            return cfg.get_ticket_button_config()
+        return {"enabled": False, "text": "📋 提交工单", "url": ""}
 
     def _async_create_ticket(self, record_id: str, user_id: str, user_name: str, chat_id: str):
         """
@@ -1615,6 +1642,7 @@ class FeishuBotAdapter(IMAdapter):
                 doc_count=doc_count,
                 mode=mode,
                 feedbacks=feedbacks,
+                ticket_button_config=self._get_ticket_button_config(),
             )
             success, new_message_id = FeishuMessageBuilder.send(self.base_url, token, message_id, payload)
 
@@ -1722,6 +1750,7 @@ class FeishuBotAdapter(IMAdapter):
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
+                    ticket_button_config=self._get_ticket_button_config(),
                 )
 
                 # 转换为卡片交互响应格式
@@ -1816,6 +1845,7 @@ class FeishuBotAdapter(IMAdapter):
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
+                    ticket_button_config=self._get_ticket_button_config(),
                 )
 
                 # 转换为卡片交互响应格式
@@ -1889,6 +1919,7 @@ class FeishuBotAdapter(IMAdapter):
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
+                    ticket_button_config=self._get_ticket_button_config(),
                 )
 
                  # 转换为卡片交互响应格式
@@ -1998,6 +2029,7 @@ class FeishuBotAdapter(IMAdapter):
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
+                    ticket_button_config=self._get_ticket_button_config(),
                 )
 
                 # 将 payload 转换为卡片交互响应格式
