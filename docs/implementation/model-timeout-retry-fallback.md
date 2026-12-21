@@ -66,7 +66,7 @@ ai:
 
 - `image` 块（含 `tool_result.content` 内嵌的）→ 占位文本 `[图片：当前回退模型不支持图片输入，已省略]`
 - `thinking` / `redacted_thinking` 块 → 丢弃
-- 带 `tools` 且 `ai.secondary.disable_thinking` 为 true（默认）时，显式设置 `thinking={"type": "disabled"}`
+- 带 `tools` 时固定显式设置 `thinking={"type": "disabled"}`（无配置开关）
 - 清理后 content 为空 → 补占位文本，避免空 content 400
 - 不修改入参（深拷贝）；常规回退还会过 `audit_api_messages` 自检，不通过就不发二级，抛回主模型原错误
 - 日志字段 `sanitized_image` / `sanitized_thinking` / `thinking_disabled` 记录清理与 thinking 策略
@@ -85,7 +85,7 @@ Agentic 模式主模型 claude-sonnet-5-5 超时（APITimeoutError，约 90s）�
 4. 400 发生在服务端请求校验阶段，所以发出即返回，与网络无关；外层按 timeout 类型反复重试二级仍同样 400。
 
 ### 修复
-回退到二级模型且请求带 `tools` 时显式传 `thinking={"type": "disabled"}`（`prepare_secondary_kwargs`），走非 thinking 模式后不再要求回传 thinking 块。只在深拷贝出的回退参数上设置，主模型请求保持原样；默认开启，兼容被 gitignore 的现场旧 `config.yaml`（缺省即 true），仅当二级端点不支持 `thinking` 参数时才需配 `ai.secondary.disable_thinking: false`。
+回退到二级模型且请求带 `tools` 时固定显式传 `thinking={"type": "disabled"}`（`prepare_secondary_kwargs`，无配置开关），走非 thinking 模式后不再要求回传 thinking 块。只在深拷贝出的回退参数上设置，主模型请求保持原样；不带 `tools` 的普通问答回退不注入。
 
 ### 复现步骤
 1. 配置主模型（带 tools 的 Agentic/Operations 模式）与二级模型 deepseek-flash（DeepSeek Anthropic 端点）
@@ -96,7 +96,7 @@ Agentic 模式主模型 claude-sonnet-5-5 超时（APITimeoutError，约 90s）�
 1. 回退请求带 `tools` 时必须显式关闭 secondary thinking；不带 `tools` 的普通问答回退保持原样
 2. 常规回退与熔断期直连二级两条路径共用 `prepare_secondary_kwargs`，不要只改一处
 3. 不得给主模型请求注入 `thinking`，也不得修改原始 `api_kwargs`
-4. 测试：`tests/unit/test_secondary_thinking_fallback.py`、`tests/unit/test_config.py`
+4. 测试：`tests/unit/test_secondary_thinking_fallback.py`
 
 ## 工具日志 status 判定
 

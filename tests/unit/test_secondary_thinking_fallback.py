@@ -9,9 +9,9 @@
      "The `content[].thinking` in the thinking mode must be passed back to the API."
   4. 重试仍 400，最终以主模型超时错误结束，用户拿到失败结果
 要求：
-  - 带 tools 的回退请求（含熔断期直连二级）必须显式 thinking={"type": "disabled"}
+  - 带 tools 的回退请求（含熔断期直连二级）必须固定显式 thinking={"type": "disabled"}
   - 主模型请求保持原样（不注入 thinking 参数），原始 api_kwargs 不被修改
-  - disable_thinking=false 时按配置不做注入
+  - 不带 tools 的普通问答回退不注入 thinking（保护不支持该参数的兼容端点）
 """
 
 import copy
@@ -68,13 +68,12 @@ def _make_status_error(exc_cls: type, message: str, status_code: int) -> Excepti
     return err
 
 
-def _provider(**secondary_overrides) -> AnthropicProvider:
+def _provider() -> AnthropicProvider:
     secondary_config = {
         "model": "deepseek-flash",
         "base_url": "https://api.deepseek.com/anthropic",
         "timeout": 30,
     }
-    secondary_config.update(secondary_overrides)
     p = AnthropicProvider(
         model="claude-sonnet-5-5",
         api_key="test-key",
@@ -179,19 +178,19 @@ def test_circuit_open_direct_secondary_disables_thinking(
     assert sec_create.call_args.kwargs["thinking"] == {"type": "disabled"}
 
 
-def test_disable_thinking_false_honored_from_config(
+def test_fallback_without_tools_does_not_inject_thinking(
     real_exc: types.SimpleNamespace,
 ) -> None:
-    """配置 disable_thinking=false 时不做注入（给不支持 thinking 参数的兼容端点用）。"""
-    p = _provider(disable_thinking=False)
+    """不带 tools 的普通问答回退保持原样：不注入 thinking（保护兼容端点）。"""
+    p = _provider()
     p.client.messages.create.side_effect = _make_timeout(real_exc.APITimeoutError)
     ok = MagicMock(stop_reason="end_turn", content=[])
     sec_create = p.secondary_client.with_options.return_value.messages.create
     sec_create.return_value = ok
 
     response, error = p._call_with_retry(
-        mode="Agentic", model=p.model, max_tokens=4096, system="s",
-        messages=_tool_history_messages(), tools=_TOOLS,
+        mode="RAG", model=p.model, max_tokens=4096, system="s",
+        messages=[{"role": "user", "content": "普通提问"}],
     )
 
     assert error is None and response is ok

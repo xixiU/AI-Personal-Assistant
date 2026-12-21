@@ -14,21 +14,6 @@ def _strip_config_str(value: Any) -> Any:
     return value.strip() if isinstance(value, str) else value
 
 
-def _parse_bool(value: Any, default: bool) -> bool:
-    """宽松解析 YAML 布尔值（兼容 true/false 与字符串 "true"/"false"/"1"/"0"）。"""
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        text = value.strip().lower()
-        if text in ("true", "1", "yes", "on"):
-            return True
-        if text in ("false", "0", "no", "off"):
-            return False
-    if isinstance(value, (int, float)):
-        return bool(value)
-    return default
-
-
 @dataclass
 class RepositoryConfig:
     """单个仓库配置"""
@@ -90,11 +75,6 @@ class Config:
     # 子调用（关键词提取/文档过滤/质量评估/安全判定等）单次超时（秒）。
     # config.yaml 被 gitignore，现场旧配置不配此键时也必须靠这个默认值生效。
     ai_secondary_subcall_timeout: int = 20
-    # 二级模型回退请求带 tools 时是否显式关闭 thinking。
-    # 默认 True：DeepSeek Anthropic 兼容端点默认开启 thinking，带 tools 时强制要求
-    # 回传历史 assistant 的 thinking 块，而主模型历史里没有这些块 → 回退请求立即 400。
-    # config.yaml 被 gitignore，旧配置不配此键时也按 True 生效。
-    ai_secondary_disable_thinking: bool = True
 
     # 飞书文档配置
     feishu_docs_enabled: bool = False
@@ -324,10 +304,6 @@ class Config:
                 config.ai_secondary_timeout = secondary.get("timeout", config.ai_secondary_timeout)
                 config.ai_secondary_subcall_timeout = (
                     secondary.get("subcall_timeout") or config.ai_secondary_subcall_timeout
-                )
-                config.ai_secondary_disable_thinking = _parse_bool(
-                    secondary.get("disable_thinking"),
-                    config.ai_secondary_disable_thinking,
                 )
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
