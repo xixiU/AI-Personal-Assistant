@@ -98,6 +98,17 @@ Agentic 模式主模型 claude-sonnet-5-5 超时（APITimeoutError，约 90s）�
 3. 不得给主模型请求注入 `thinking`，也不得修改原始 `api_kwargs`
 4. 测试：`tests/unit/test_secondary_thinking_fallback.py`
 
+## 主模型响应含 thinking 块时的处理（日志兼容）
+
+主模型请求未传 `thinking` 参数，但上游（兼容网关/模型默认）仍可能返回 `thinking` 块。`collect_assistant_content` 仍**不回传**这类块（请求体行为不变，主模型历史保持原样），但将 `thinking` / `redacted_thinking` 视为已知不回传块：
+
+- 不再进入“响应内容异常”WARNING（Agentic / Operations 循环的 `collect_notes` 为空）
+- 每次调用汇总一条 INFO：`thinking 类块` 数量、`redacted_thinking` 数量、`has_signature` 布尔值（不打印思考正文）
+- 真正未知的块类型仍保留 WARNING `block[N] 类型 X 未被处理，不回传`
+- 二级回退照旧由 `sanitize_for_secondary` 剥离 thinking 块，并对带 `tools` 请求固定注入 `thinking={"type": "disabled"}`
+
+测试：`tests/unit/test_anthropic_api_diagnostics.py::TestCollectAssistantContent`
+
 ## 工具日志 status 判定
 
 统一由 `src/ai_assistant/utils/tool_log.py` 的 `tool_status`（第 35–49 行）判定，按以下优先级：

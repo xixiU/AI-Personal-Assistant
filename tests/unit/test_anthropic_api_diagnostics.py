@@ -548,6 +548,54 @@ class TestCollectAssistantContent:
                 f"说明 :1329 的不可达分支变可达了，必须恢复那段兜底"
             )
 
+    def test_thinking_blocks_known_not_warned_and_still_dropped(self):
+        """thinking/redacted_thinking 是正常响应块：不回传、不产生异常 notes，仅 INFO 汇总。"""
+        from loguru import logger
+
+        from ai_assistant.providers.anthropic_provider import collect_assistant_content
+
+        secret_thought = "SECRET_THINKING_BODY_SHOULD_NOT_LEAK"
+        blocks = [
+            Mock(type="thinking", thinking=secret_thought, signature="sig_valid"),
+            Mock(type="redacted_thinking", data="opaque_payload"),
+            Mock(type="tool_use", id="toolu_01A", name="read_file", input={"path": "a.java"}),
+        ]
+        records = []
+        sink_id = logger.add(
+            lambda m: records.append(f"{m.record['level'].name} {m.record['message']}"),
+            level="DEBUG",
+        )
+        try:
+            content, tool_uses, notes = collect_assistant_content(blocks)
+        finally:
+            logger.remove(sink_id)
+
+        assert notes == [], f"thinking 块不应产生异常告警 notes: {notes}"
+        assert [b["type"] for b in content] == ["tool_use"], "thinking 块仍不得回传"
+        assert len(tool_uses) == 1
+        assert any(
+            r.startswith("INFO") and "thinking 类块" in r
+            and "thinking=1" in r and "redacted_thinking=1" in r and "has_signature=True" in r
+            for r in records
+        ), f"缺少 thinking 汇总 INFO 日志: {records}"
+        assert all(secret_thought not in r and "opaque_payload" not in r for r in records), (
+            "thinking 正文不得进入日志"
+        )
+        assert not any(r.startswith("WARNING") and "thinking" in r for r in records)
+
+    def test_unknown_block_type_still_warned(self):
+        """真正未知的响应块类型仍保留 WARNING 告警 note，不得被 thinking 兼容逻辑吞掉。"""
+        from ai_assistant.providers.anthropic_provider import collect_assistant_content
+
+        blocks = [
+            Mock(type="weird_block"),
+            Mock(type="text", text="正常文本"),
+        ]
+        content, _tool_uses, notes = collect_assistant_content(blocks)
+
+        assert [b["type"] for b in content] == ["text"]
+        assert any("weird_block" in n and "未被处理" in n for n in notes), notes
+
 
 # ==================== P1-A 合法但可疑的观察不得参与决策 ====================
 

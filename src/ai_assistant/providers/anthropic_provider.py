@@ -705,6 +705,10 @@ def try_trim_last_tool_round(api_messages: List[Dict[str, Any]]) -> tuple:
     return trimmed, None
 
 
+# 响应里已知但不回传的思考类块（模型/网关默认开启 thinking 时会返回）
+_KNOWN_THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+
+
 def collect_assistant_content(response_content: Any) -> tuple:
     """
     收集一轮响应里的 assistant content，并剔除会让【下一轮】请求 400 的块。
@@ -714,6 +718,11 @@ def collect_assistant_content(response_content: Any) -> tuple:
     "text content blocks must be non-empty"。所以这里是唯一能拦住它的位置，
     而不是等到发请求时才发现。
 
+    thinking / redacted_thinking 是模型默认开启 thinking 时的正常输出：
+    按当前约定不回传（主模型沿用既有行为，二级回退由 sanitize_for_secondary 剥离），
+    但不计入异常 notes（避免调用方每轮打"响应内容异常" WARNING），只汇总一条 INFO
+    留痕（块数、是否带 signature，不打印思考正文）。
+
     Args:
         response_content: response.content（block 列表）
 
@@ -721,11 +730,15 @@ def collect_assistant_content(response_content: Any) -> tuple:
         (assistant_content, tool_uses, notes) 三元组
         - assistant_content: 可安全回传的 content block 列表
         - tool_uses: 需要执行的 tool_use 原始 block 列表
-        - notes: 被丢弃/可疑块的中文说明（调用方打 WARNING）
+        - notes: 被丢弃/可疑块的中文说明（调用方打 WARNING；
+          thinking/redacted_thinking 属于已知不回传块，不在此列）
     """
     assistant_content: List[Dict[str, Any]] = []
     tool_uses: List[Any] = []
     notes: List[str] = []
+    thinking_count = 0
+    redacted_count = 0
+    thinking_with_signature = 0
 
     for idx, block in enumerate(response_content or []):
         btype = getattr(block, "type", None)
@@ -758,8 +771,24 @@ def collect_assistant_content(response_content: Any) -> tuple:
             })
             tool_uses.append(block)
 
+        elif btype in _KNOWN_THINKING_BLOCK_TYPES:
+            thinking_count += 1
+            if btype == "redacted_thinking":
+                redacted_count += 1
+            else:
+                signature = getattr(block, "signature", None)
+                if isinstance(signature, str) and signature.strip():
+                    thinking_with_signature += 1
+
         elif btype is not None:
             notes.append(f"block[{idx}] 类型 {btype} 未被处理，不回传")
+
+    if thinking_count:
+        logger.info(
+            f"响应含 {thinking_count} 个 thinking 类块（按约定不回传）: "
+            f"thinking={thinking_count - redacted_count}, redacted_thinking={redacted_count}, "
+            f"has_signature={thinking_with_signature > 0}"
+        )
 
     return assistant_content, tool_uses, notes
 
