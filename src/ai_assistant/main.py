@@ -2211,10 +2211,17 @@ class AIAssistant:
                 self.config.get_ticket_button_config()
                 if hasattr(self.config, 'get_ticket_button_config') else None
             )
+            # 简单模式（URL 跳转）与自定义插件模式（转工单按钮）互斥：
+            # 简单模式生效时置空 record_id，避免卡片同时出现两个工单按钮
+            simple_ticket_active = bool(
+                isinstance(ticket_button_config, dict)
+                and ticket_button_config.get("enabled")
+                and ticket_button_config.get("url")
+            )
             payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text,
                 message_id="placeholder",
-                record_id=record_id,  # 传递 record_id 用于转工单
+                record_id=None if simple_ticket_active else record_id,  # 传递 record_id 用于转工单
                 elapsed_time=elapsed_time,
                 tool_rounds=tool_rounds,
                 doc_count=doc_count,

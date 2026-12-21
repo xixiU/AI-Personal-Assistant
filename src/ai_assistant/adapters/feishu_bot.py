@@ -157,6 +157,20 @@ class FeishuBotAdapter(IMAdapter):
             return cfg.get_ticket_button_config()
         return {"enabled": False, "text": "📋 提交工单", "url": ""}
 
+    def _resolve_ticket_button_args(self, record_id: Optional[str]) -> Dict[str, Any]:
+        """解析卡片工单按钮参数（简单模式与自定义插件模式互斥）
+
+        - 简单模式生效（enabled 且 url 非空）：只渲染 URL 跳转按钮，record_id 置空，
+          避免同时出现"📋 转工单"插件按钮造成重复
+        - 否则：ticket_button_config 为空配置，record_id 原样透传，由插件按钮接管
+        """
+        ticket_config = self._get_ticket_button_config()
+        simple_active = bool(ticket_config.get("enabled") and ticket_config.get("url"))
+        return {
+            "record_id": None if simple_active else record_id,
+            "ticket_button_config": ticket_config,
+        }
+
     def _async_create_ticket(self, record_id: str, user_id: str, user_name: str, chat_id: str):
         """
         异步创建工单并私信通知结果
@@ -1636,13 +1650,12 @@ class FeishuBotAdapter(IMAdapter):
             payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text,
                 message_id="placeholder",
-                record_id=record_id,
                 elapsed_time=elapsed_time,
                 tool_rounds=tool_rounds,
                 doc_count=doc_count,
                 mode=mode,
                 feedbacks=feedbacks,
-                ticket_button_config=self._get_ticket_button_config(),
+                **self._resolve_ticket_button_args(record_id),
             )
             success, new_message_id = FeishuMessageBuilder.send(self.base_url, token, message_id, payload)
 
@@ -1744,13 +1757,12 @@ class FeishuBotAdapter(IMAdapter):
                 original_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
-                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
-                    ticket_button_config=self._get_ticket_button_config(),
+                    **self._resolve_ticket_button_args(record_id),
                 )
 
                 # 转换为卡片交互响应格式
@@ -1839,13 +1851,12 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
-                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
-                    ticket_button_config=self._get_ticket_button_config(),
+                    **self._resolve_ticket_button_args(record_id),
                 )
 
                 # 转换为卡片交互响应格式
@@ -1913,13 +1924,12 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
-                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
-                    ticket_button_config=self._get_ticket_button_config(),
+                    **self._resolve_ticket_button_args(record_id),
                 )
 
                  # 转换为卡片交互响应格式
@@ -2023,13 +2033,12 @@ class FeishuBotAdapter(IMAdapter):
                 updated_card_payload = FeishuMessageBuilder.ai_reply_card(
                     reply_text=history_record.get("answer", ""),
                     message_id="placeholder",
-                    record_id=record_id,
                     elapsed_time=elapsed_time,
                     tool_rounds=tool_rounds,
                     doc_count=doc_count,
                     mode=mode,
                     feedbacks=feedbacks,
-                    ticket_button_config=self._get_ticket_button_config(),
+                    **self._resolve_ticket_button_args(record_id),
                 )
 
                 # 将 payload 转换为卡片交互响应格式
