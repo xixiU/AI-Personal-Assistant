@@ -60,15 +60,43 @@ ai:
 6. **主模型第一次失败时不发告警**（`test_main_answer_primary_first_failure_no_alert`）：主模型失败、二级成功时，metadata 中没有 error。
 7. **子调用回退**（`test_subcall_secondary_fails_falls_back_to_primary`）：二级模型超时 → 用主模型重试一次成功。
 
-## 回退请求清理（`sanitize_for_secondary`）
+## 回退请求清理（`sanitize_for_secondary` / `prepare_secondary_kwargs`）
 
 回退到二级模型前不再原样转发 `api_kwargs`，常规回退（`_call_secondary_fallback`）和熔断期直连二级都先清理：
 
 - `image` 块（含 `tool_result.content` 内嵌的）→ 占位文本 `[图片：当前回退模型不支持图片输入，已省略]`
 - `thinking` / `redacted_thinking` 块 → 丢弃
+- 带 `tools` 且 `ai.secondary.disable_thinking` 为 true（默认）时，显式设置 `thinking={"type": "disabled"}`
 - 清理后 content 为空 → 补占位文本，避免空 content 400
 - 不修改入参（深拷贝）；常规回退还会过 `audit_api_messages` 自检，不通过就不发二级，抛回主模型原错误
-- 日志字段 `sanitized_image` / `sanitized_thinking` 记录清理数量
+- 日志字段 `sanitized_image` / `sanitized_thinking` / `thinking_disabled` 记录清理与 thinking 策略
+
+## 二级模型 thinking 模式 400（2026-12-21 现场 request_id=c0c41ec5b475）
+
+### 现象
+Agentic 模式主模型 claude-sonnet-5-5 超时（APITimeoutError，约 90s），回退 deepseek-flash（`https://api.deepseek.com/anthropic`）后每次立即 400（elapsed_ms=257 / 123）：
+`The content[].thinking in the thinking mode must be passed back to the API.`
+重试耗尽后以主模型超时错误结束，用户拿到失败结果。
+
+### 根因
+1. DeepSeek Anthropic 兼容端点对 deepseek-flash / deepseek-v4-pro **默认开启 thinking 模式**（请求不传 `thinking` 时也是开启的）。
+2. thinking 模式下，请求只要带 `tools`，就要求把历史 assistant 消息的 `thinking` 块原样回传；缺失且无法按工具调用 ID 恢复时直接返回 400。
+3. 回退请求复用主模型的 `api_kwargs`（同一份 messages + tools）。主模型路径的历史里本来就没有 thinking 块：`collect_assistant_content` 只回传 text/tool_use，`sanitize_for_secondary` 也会丢弃 thinking 块，因此 `sanitized_thinking=0` 表示“没有可回传的块”，而不是清理掉了。
+4. 400 发生在服务端请求校验阶段，所以发出即返回，与网络无关；外层按 timeout 类型反复重试二级仍同样 400。
+
+### 修复
+回退到二级模型且请求带 `tools` 时显式传 `thinking={"type": "disabled"}`（`prepare_secondary_kwargs`），走非 thinking 模式后不再要求回传 thinking 块。只在深拷贝出的回退参数上设置，主模型请求保持原样；默认开启，兼容被 gitignore 的现场旧 `config.yaml`（缺省即 true），仅当二级端点不支持 `thinking` 参数时才需配 `ai.secondary.disable_thinking: false`。
+
+### 复现步骤
+1. 配置主模型（带 tools 的 Agentic/Operations 模式）与二级模型 deepseek-flash（DeepSeek Anthropic 端点）
+2. 构造一轮带 `tools`、历史含 assistant `tool_use` 但无 `thinking` 块的请求
+3. 模拟主模型 APITimeoutError，观察回退请求：未关闭 thinking 时二级立即 400；关闭后成功
+
+### 防回归注意点
+1. 回退请求带 `tools` 时必须显式关闭 secondary thinking；不带 `tools` 的普通问答回退保持原样
+2. 常规回退与熔断期直连二级两条路径共用 `prepare_secondary_kwargs`，不要只改一处
+3. 不得给主模型请求注入 `thinking`，也不得修改原始 `api_kwargs`
+4. 测试：`tests/unit/test_secondary_thinking_fallback.py`、`tests/unit/test_config.py`
 
 ## 工具日志 status 判定
 
@@ -168,5 +196,5 @@ grep "工具调用结束" logs/*.log | grep -E "status=(error|timeout)"
 
 ## 遗留
 
-- 现场二级模型 BadRequest 的根因仍需完整报错正文确认；如果清理后仍然 400，查 `sanitized_*` 日志和上游报错正文。
-- anthropic 打桩分散在多个测试文件里（`sys.modules` 里放 `anthropic` 的写法，实际是 15 个文件、17 处，含本次新增的 2 个），后续统一放到 `tests/conftest.py`。
+- 现场二级模型 BadRequest 根因已确认并修复（见上文“二级模型 thinking 模式 400”）
+- anthropic 打桩分散在多个测试文件里（`sys.modules` 里放 `anthropic` 的写法，本次新增的防回归测试也沿用该方式），后续统一放到 `tests/conftest.py`。

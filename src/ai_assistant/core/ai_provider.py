@@ -466,6 +466,35 @@ def resolve_subcall_timeout(secondary_config: Optional[Dict[str, Any]]) -> float
     return value if value > 0 else float(DEFAULT_SUBCALL_TIMEOUT)
 
 
+# 二级模型回退请求是否禁用 thinking 的默认值。
+# config.yaml 被 gitignore，现场旧配置没有 ai.secondary.disable_thinking 时靠它生效。
+DEFAULT_SECONDARY_DISABLE_THINKING = True
+
+
+def resolve_secondary_disable_thinking(secondary_config: Optional[Dict[str, Any]]) -> bool:
+    """从二级模型配置取"回退请求带 tools 时是否显式关闭 thinking"，缺省 True。
+
+    背景：DeepSeek Anthropic 兼容端点默认开启 thinking 模式；请求带 tools 时
+    强制要求把历史 assistant 的 thinking 块原样回传，而主模型路径的历史里没有
+    thinking 块，回退请求会立即被 400 拒绝：
+    "The `content[].thinking` in the thinking mode must be passed back to the API."
+    """
+    raw = (secondary_config or {}).get("disable_thinking")
+    if raw is None:
+        return DEFAULT_SECONDARY_DISABLE_THINKING
+    if isinstance(raw, bool):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip().lower()
+        if text in ("true", "1", "yes", "on"):
+            return True
+        if text in ("false", "0", "no", "off"):
+            return False
+    if isinstance(raw, (int, float)):
+        return bool(raw)
+    return DEFAULT_SECONDARY_DISABLE_THINKING
+
+
 def log_subcall_timing(
     subcall: str,
     model: str,

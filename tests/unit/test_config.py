@@ -35,3 +35,19 @@ def test_config_default_values():
     assert config.trigger_keyword == "【ai】"
     assert config.context_max_messages == 10
     assert config.reply_mode == "clipboard"
+    assert config.ai_secondary_disable_thinking is True
+
+
+def test_secondary_disable_thinking_default_true_for_old_config():
+    """config.yaml 被 gitignore：旧配置不写 disable_thinking 也必须默认生效。"""
+    def _load(secondary):
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.yaml', delete=False) as f:
+            yaml.safe_dump({"ai": {"secondary": secondary}}, f)
+            path = f.name
+        try:
+            return Config.load(path)
+        finally:
+            os.unlink(path)
+
+    assert _load({"model": "deepseek-flash"}).ai_secondary_disable_thinking is True
+    assert _load({"model": "deepseek-flash", "disable_thinking": False}).ai_secondary_disable_thinking is False

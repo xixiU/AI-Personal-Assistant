@@ -71,6 +71,11 @@ ai:
     model: ""              # 留空则所有调用走主模型（对旧配置零影响）
     timeout: 90            # 可选，留空继承主模型 timeout
     subcall_timeout: 20    # 可选，子调用单次超时（秒），SDK 自动重试已关闭；不配默认 20
+    # 二级模型回退请求带 tools 时是否显式传 thinking={"type":"disabled"}（默认 true）。
+    # DeepSeek Anthropic 兼容端点默认开启 thinking，带 tools 时要求回传历史 thinking 块，
+    # 主模型历史里没有这些块会让回退请求立即 400；关闭 thinking 后不再要求。
+    # 仅在兼容端点不支持 thinking 参数时才需要设为 false。
+    disable_thinking: true
 
   timeout: 90  # 超时时间（秒），文档获取可能较慢，建议设置较大值
   timeout_retries: 2  # 主回答超时（APITimeoutError）时主模型重试次数，仍失败才回退二级模型；连接错误/5xx 策略不变

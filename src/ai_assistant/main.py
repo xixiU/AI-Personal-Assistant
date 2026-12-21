@@ -147,6 +147,7 @@ class AIAssistant:
             "model": self.config.ai_secondary_model or None,
             "timeout": self.config.ai_secondary_timeout if self.config.ai_secondary_timeout > 0 else None,
             "subcall_timeout": self.config.ai_secondary_subcall_timeout,
+            "disable_thinking": self.config.ai_secondary_disable_thinking,
         }
 
         # 防回归：ai.primary.model 被注释掉时会静默回落到 config.py 的默认值

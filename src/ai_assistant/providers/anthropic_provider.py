@@ -34,6 +34,7 @@ from ai_assistant.core.ai_provider import (
     log_subcall_degraded,
     log_subcall_timing,
     resolve_subcall_timeout,
+    resolve_secondary_disable_thinking,
     wrap_user_data,
     detect_insufficient_answer,
     extract_first_json_object,
@@ -819,6 +820,43 @@ def sanitize_for_secondary(api_kwargs: Dict[str, Any]) -> Tuple[Dict[str, Any], 
     return new_kwargs, stats
 
 
+# 二级模型请求显式关闭 thinking 的参数（Anthropic 官方与 DeepSeek 兼容端点均支持）
+_SECONDARY_THINKING_DISABLED: Dict[str, str] = {"type": "disabled"}
+
+
+def prepare_secondary_kwargs(
+    api_kwargs: Dict[str, Any],
+    sec_model: str,
+    disable_thinking: bool = True,
+) -> Tuple[Dict[str, Any], Dict[str, int]]:
+    """
+    生成发给二级模型的请求参数：清理不兼容块 + 设置模型 + thinking 策略（不修改入参）。
+
+    为什么带 tools 时必须显式关闭 thinking：
+    DeepSeek 等 Anthropic 兼容端点默认开启 thinking 模式；请求带 tools 时，端点
+    强制要求把历史 assistant 的 thinking 块原样回传。主模型路径的历史里没有
+    thinking 块（collect_assistant_content 不回传 thinking，sanitize_for_secondary
+    也会丢弃 thinking/redacted_thinking），回退请求一发出就被 400 拒绝：
+      "The `content[].thinking` in the thinking mode must be passed back to the API."
+    显式传 thinking={"type": "disabled"} 走非 thinking 模式后不再要求回传。
+    断言只作用于带 tools 的回退请求，不带 tools 的普通问答回退保持原样，避免给
+    不支持 thinking 参数的兼容端点引入额外字段。
+
+    Args:
+        api_kwargs: 主模型请求参数（只读，内部深拷贝 messages）
+        sec_model: 二级模型名
+        disable_thinking: 是否对带 tools 的回退请求显式关闭 thinking
+
+    Returns:
+        (二级模型 kwargs, 清理统计 {"image": n, "thinking": n})
+    """
+    fallback_kwargs, stats = sanitize_for_secondary(api_kwargs)
+    fallback_kwargs["model"] = sec_model
+    if disable_thinking and fallback_kwargs.get("tools"):
+        fallback_kwargs["thinking"] = dict(_SECONDARY_THINKING_DISABLED)
+    return fallback_kwargs, stats
+
+
 # ============================================================================
 # 连接失败诊断（APIConnectionError 只带 "Connection error."，定位不了原因）
 # ============================================================================
@@ -970,6 +1008,8 @@ class AnthropicProvider(AIProvider):
         self.secondary_timeout: float = float(timeout)
         # 子调用单次超时：与是否配了二级模型无关，主模型兜底的子调用同样受它约束
         self.subcall_timeout: float = resolve_subcall_timeout(secondary_config)
+        # 回退请求带 tools 时是否显式关闭 thinking（DeepSeek 默认开启 thinking 需要适配）
+        self.secondary_disable_thinking: bool = resolve_secondary_disable_thinking(secondary_config)
 
         if secondary_config:
             sec_model = secondary_config.get("model")
@@ -1152,9 +1192,12 @@ class AnthropicProvider(AIProvider):
         from ai_assistant.core.trace_context import get_trace_id
 
         sec_model = str(self.secondary_model)
-        # ⚠️ 不能原样转发：清理二级模型不兼容的块（image/thinking），再过结构自检
-        fallback_kwargs, stats = sanitize_for_secondary(api_kwargs)
-        fallback_kwargs["model"] = sec_model
+        # ⚠️ 不能原样转发：清理二级模型不兼容的块（image/thinking），再过结构自检；
+        # 带 tools 时显式关闭 thinking，避免 DeepSeek 等默认 thinking 的端点要求回传
+        # 主模型历史里不存在的 thinking 块（400）
+        fallback_kwargs, stats = prepare_secondary_kwargs(
+            api_kwargs, sec_model, disable_thinking=self.secondary_disable_thinking
+        )
         issues = audit_api_messages(fallback_kwargs.get("messages"))
         if issues:
             logger.error(
@@ -1166,7 +1209,8 @@ class AnthropicProvider(AIProvider):
         logger.warning(
             f"{mode} 模式主模型失败，回退二级模型重试 1 次: request_id={get_trace_id()}, "
             f"fallback_from={self.model}, fallback_to={sec_model}, error={type(primary_error).__name__}, "
-            f"sanitized_image={stats['image']}, sanitized_thinking={stats['thinking']}"
+            f"sanitized_image={stats['image']}, sanitized_thinking={stats['thinking']}, "
+            f"thinking_disabled={fallback_kwargs.get('thinking') == _SECONDARY_THINKING_DISABLED}"
         )
         started = time.time()
         try:
@@ -1310,10 +1354,15 @@ class AnthropicProvider(AIProvider):
             try:
                 sec_client = self.secondary_client.with_options(
                     timeout=self.secondary_timeout, max_retries=0)
-                logger.info(f"{mode} 模式主模型熔断中，直接使用二级模型: model={sec_model}")
-                # 熔断期同样必须清理不兼容块（与 _call_secondary_fallback 一致）
-                cb_kwargs, _ = sanitize_for_secondary(api_kwargs)
-                cb_kwargs["model"] = sec_model
+                # 熔断期同样必须清理不兼容块并关闭 thinking（与 _call_secondary_fallback 一致）
+                cb_kwargs, cb_stats = prepare_secondary_kwargs(
+                    api_kwargs, sec_model, disable_thinking=self.secondary_disable_thinking
+                )
+                logger.info(
+                    f"{mode} 模式熔断期直接使用二级模型: model={sec_model}, "
+                    f"sanitized_image={cb_stats['image']}, sanitized_thinking={cb_stats['thinking']}, "
+                    f"thinking_disabled={cb_kwargs.get('thinking') == _SECONDARY_THINKING_DISABLED}"
+                )
                 sec_response = sec_client.messages.create(**cb_kwargs)
             except Exception as e:
                 logger.warning(
