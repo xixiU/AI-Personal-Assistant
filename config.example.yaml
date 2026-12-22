@@ -231,9 +231,12 @@ troubleshoot:
   #   仅在 enabled: true 时读取，否则用默认值 300 秒 / 6 轮
 
   # ====== 多仓库配置（推荐） ======
-  # 支持同时配置多个代码仓库，AI 可在排查时切换仓库
+  # 支持同时配置多个代码仓库。多仓库时每次调用代码工具都要指定 repo，不存在"当前仓库"。
+  # 问题里点名了某个仓库（仓库名、aliases、或描述里"也叫/常说XXX"的称呼）时，代码会先
+  # 确定性定位到该仓库；命中多个或没命中则由模型按 repo 参数显式选择，不会默认落到第一个仓库。
+  # 可选键 aliases：用户口语里对该仓库的称呼（如 ["3.5.5客户端"]），与描述派生的别名取并集；不配也行，旧配置照常工作。
   repositories:
-    - name: "backend"                 # 仓库标识名（用于 AI 切换）
+    - name: "backend"                 # 仓库标识名（工具的 repo 参数取值）
       repo_path: "./data/backend_repo"  # 仓库本地路径（需提前 git clone）
       default_ref: "origin/main"      # 默认分支
       description: "Java 后端服务代码"  # 描述（帮助 AI 判断该去哪个仓库查）
@@ -241,6 +244,7 @@ troubleshoot:
       auth_username: "deploy"         # HTTPS 模式用户名
       auth_password: "your_token"     # HTTPS 模式密码/token（建议使用 access token）
     # - name: "frontend"
+    #   aliases: ["前端", "3.5.5客户端"]   # 可选：口语称呼
     #   repo_path: "./data/frontend_repo"
     #   default_ref: "origin/develop"
     #   auth_mode: "ssh"

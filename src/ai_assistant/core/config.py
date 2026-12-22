@@ -14,6 +14,17 @@ def _strip_config_str(value: Any) -> Any:
     return value.strip() if isinstance(value, str) else value
 
 
+def _parse_aliases(value: Any) -> List[str]:
+    """aliases 容错解析：缺省/None → []；字符串 → 单元素；列表 → 去空白去空项"""
+    if not value:
+        return []
+    if isinstance(value, str):
+        value = [value]
+    if not isinstance(value, (list, tuple)):
+        return []
+    return [str(v).strip() for v in value if str(v).strip()]
+
+
 @dataclass
 class RepositoryConfig:
     """单个仓库配置"""
@@ -25,6 +36,7 @@ class RepositoryConfig:
     auth_username: str = ""           # HTTPS 模式的用户名
     auth_password: str = ""           # HTTPS 模式的密码/token
     auth_ssh_key: str = ""            # SSH 模式指定私钥路径（可选）
+    aliases: List[str] = field(default_factory=list)  # 可选：用户口语里对该仓库的称呼（如 "3.5.5客户端"），与描述里"也叫/常说"派生的别名取并集
 
 
 @dataclass
@@ -402,6 +414,7 @@ class Config:
                         auth_username=repo.get("auth_username", ""),
                         auth_password=repo.get("auth_password", ""),
                         auth_ssh_key=repo.get("auth_ssh_key", ""),
+                        aliases=_parse_aliases(repo.get("aliases")),
                     )
                     for repo in ts["repositories"]
                 ]

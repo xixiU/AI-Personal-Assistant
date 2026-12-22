@@ -4,7 +4,7 @@
 === 现场 bug（日志 fallback: denied）===
 _fallback_to_operations 在降级前调用 ops_manager.is_authorized，不在运维白名单、
 所在群也不在群组白名单的用户直接拿到 fallback=denied，降级对普通用户全部失效。
-但降级实际走的是 _send_with_context_agentic，只有 git / switch_repo / log / doc
+但降级实际走的是 _send_with_context_agentic，只有 git / log / doc
 只读工具，没有任何机器/SSH 运维工具，根本不需要运维鉴权。
 运维鉴权只属于用户主动进入的运维模式 _send_with_context_operations。
 

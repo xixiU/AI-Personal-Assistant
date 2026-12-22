@@ -2314,23 +2314,14 @@ class AnthropicProvider(AIProvider):
 
         has_git = bool(self.git_tools_enabled and self.git_tools)
 
-        # 构建工具列表（多仓库时追加 switch_repo 工具）
+        # 构建工具列表。多仓库时每个 git 工具都带必填 repo 参数：不再有"当前活跃仓库"这种
+        # 跨请求共享的可变状态（旧 switch_repo 已移除），仓库由本次请求的路由结果或模型显式指定。
+        multi_repo = bool(has_git and self.repo_manager and len(self.repo_manager.list_repos()) > 1)
         tools_schema = list(GIT_TOOLS_SCHEMA) if has_git else []
-        if has_git and self.repo_manager and len(self.repo_manager.list_repos()) > 1:
-            tools_schema.append({
-                "name": "switch_repo",
-                "description": "切换当前代码排查的目标仓库。切换后，search_code、find_files、read_file、list_dir、run_git_command 等工具将在新仓库中执行。注意：本工具会改变全局状态，必须单独一轮调用，不要和查询类工具放在同一轮。",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "repo_name": {
-                            "type": "string",
-                            "description": "目标仓库名称"
-                        }
-                    },
-                    "required": ["repo_name"]
-                }
-            })
+        routed_repo: Optional[str] = None  # 局部变量：provider 是单例，禁止挂 self
+        if multi_repo:
+            tools_schema = self._with_repo_param(tools_schema, self.repo_manager.names())
+            routed_repo = self._route_repo(messages)
         if log_tools is not None:
             tools_schema.extend(LOG_TOOLS_SCHEMA)
         if doc_tools is not None:
@@ -2396,6 +2387,9 @@ class AnthropicProvider(AIProvider):
             "   - 未指定组件 → 从日志的包名/类名/路径推断仓库",
             "     （如 com.iflytek.icourt + ts-service 路径 → ts-service），",
             "     推断不出再看仓库描述里的默认仓库",
+            "   - 【多仓库首步规则】问题点名了某个产品/客户端/版本（如\"3.5.5 客户端\"、\"内网国产化客户端\"、\"小程序\"）时，"
+            "     第一步先对照【可用代码仓库】的仓库名和描述确定对应仓库，之后每次调用代码工具都带该 repo 再检索；",
+            "     不要拿默认仓库去搜客户端的问题。拿不准时先对几个候选仓库各 list_refs(repo=…) 看一眼，不要猜",
             "   - 只有在\"信息缺失到根本无法动手\"时才提问",
             "     （例如截图完全无法辨认、或同一异常在多个仓库都存在且无法区分）",
             "   - 需要澄清时也要先给出已能得到的分析结论，把问题放在最后，不要只回一堆问题",
@@ -2462,7 +2456,7 @@ class AnthropicProvider(AIProvider):
             "  · 不确定用哪个关键词：同时搜 'servicelog'、'ServiceLog'、'internet_service_log'",
             "  · 前后端一起查：同时搜后端字段名和前端调用名",
             "  · 多个独立文件：同时 read_file 多个无依赖关系的文件",
-            "- 注意：switch_repo 会改变当前仓库，必须单独一轮调用，不要和查询混在一起",
+            "- 多仓库时每个代码工具都要带 repo 参数；repo 不同的查询可以放在同一轮并行，互不影响",
             "",
             "【search_code 策略】",
             "- 支持常见正则写法（优先按 Perl 风格执行，环境不支持时自动转换或拆成关键词）；",
@@ -2506,7 +2500,7 @@ class AnthropicProvider(AIProvider):
             system_parts.append("")
             system_parts.append(
                 "【本轮工具范围（优先于上文）】本轮没有接入代码仓库，上文关于 search_code、"
-                "find_files、read_file、list_dir、run_git_command、switch_repo 等代码工具的"
+                "find_files、read_file、list_dir、run_git_command 等代码工具的"
                 "说明都不适用，不要调用它们。不要声称看过源码，也不要给出代码文件和行号。\n"
                 "\n"
                 "【回答依据】你的回答应该基于以下内容，按优先级排序：\n"
@@ -2568,9 +2562,16 @@ class AnthropicProvider(AIProvider):
             system_parts.append(feedback_prompt)
 
         # 注入多仓库描述（帮助 AI 判断该去哪个仓库查）
-        if has_git and self.repo_manager and len(self.repo_manager.list_repos()) > 1:
+        if multi_repo:
             system_parts.append("")
             system_parts.append(self.repo_manager.get_repo_descriptions())
+            if routed_repo:
+                routed_ref = self.repo_manager.default_ref_of(routed_repo)
+                system_parts.append(
+                    f"【系统已按问题定位仓库】本次问题指向仓库 {routed_repo}（默认分支 {routed_ref}）。"
+                    f"调用代码工具时 repo 填 {routed_repo}，除非有明确线索指向另一个仓库；"
+                    f"ref 不指定就取该仓库自己的默认分支，不要把别的仓库的分支名套过来。"
+                )
 
         system_prompt = "\n".join(system_parts)
 
@@ -2580,7 +2581,6 @@ class AnthropicProvider(AIProvider):
 
         # 智能搜索失败检测
         search_fail_count = 0
-        repo_switch_count = 0
 
         # 400 容错预算：请求体被拒时允许"裁掉最后一轮再继续"的次数。
         # 必须有上限 —— 否则一个持续返回 400 的上游会让循环一路裁到只剩首条
@@ -2740,7 +2740,7 @@ class AnthropicProvider(AIProvider):
                 # 执行工具调用（search_code 可并行，其他串行）
                 tool_results = []
 
-                # 纯读工具可安全并行（无共享状态）；switch_repo 会改变当前仓库，必须串行
+                # 纯读工具可安全并行（无共享状态，仓库由每个调用的 repo 参数显式指定）
                 from ai_assistant.tools.doc_tools import DOC_TOOL_NAMES
                 PARALLEL_SAFE = {"search_code", "find_files", "read_file", "list_dir"} | LOG_TOOL_NAMES | DOC_TOOL_NAMES
                 all_readonly = all(tool_use.name in PARALLEL_SAFE for tool_use in tool_uses)
@@ -2766,7 +2766,7 @@ class AnthropicProvider(AIProvider):
                             ctx = contextvars.copy_context()
                             future = executor.submit(
                                 ctx.run, self._execute_tool, tool_use.name, tool_use.input,
-                                log_tools=log_tools, doc_tools=doc_tools
+                                log_tools=log_tools, doc_tools=doc_tools, repo_scope=routed_repo
                             )
                             futures[future] = tool_use
                             start_times[future] = tool_start
@@ -2796,8 +2796,9 @@ class AnthropicProvider(AIProvider):
                                     }
                                     result_str = json.dumps(truncated_result, ensure_ascii=False)
 
-                                if self.repo_manager and len(self.repo_manager.list_repos()) > 1:
-                                    result_str = f"[当前仓库: {self.repo_manager.current_repo_name}] {result_str}"
+                                used_repo = self._result_repo(result)
+                                if used_repo:
+                                    result_str = f"[当前仓库: {used_repo}] {result_str}"
                                 # 空 content 的 tool_result 会被上游以 400 拒绝
                                 if not result_str.strip():
                                     logger.warning(f"工具 {tool_name} 结果序列化为空，补占位文本")
@@ -2836,7 +2837,10 @@ class AnthropicProvider(AIProvider):
                             from ai_assistant.core.progress_context import report_progress
                             report_progress("tool", tool_name)
                             tool_start = time.time()
-                            result = self._execute_tool(tool_name, tool_input, log_tools=log_tools, doc_tools=doc_tools)
+                            result = self._execute_tool(
+                                tool_name, tool_input, log_tools=log_tools, doc_tools=doc_tools,
+                                repo_scope=routed_repo,
+                            )
                             tool_elapsed = int((time.time() - tool_start) * 1000)
                             result_str = json.dumps(result, ensure_ascii=False)
 
@@ -2856,8 +2860,9 @@ class AnthropicProvider(AIProvider):
                                 result_str = json.dumps(truncated_result, ensure_ascii=False)
 
                             # 多仓库模式下，工具结果前缀加当前仓库名
-                            if self.repo_manager and len(self.repo_manager.list_repos()) > 1:
-                                result_str = f"[当前仓库: {self.repo_manager.current_repo_name}] {result_str}"
+                            used_repo = self._result_repo(result)
+                            if used_repo:
+                                result_str = f"[当前仓库: {used_repo}] {result_str}"
                             # 空 content 的 tool_result 会被上游以 400 拒绝
                             if not result_str.strip():
                                 logger.warning(f"工具 {tool_name} 结果序列化为空，补占位文本")
@@ -2885,12 +2890,6 @@ class AnthropicProvider(AIProvider):
                                         search_fail_count = 0  # 重置避免重复日志
                                 else:
                                     search_fail_count = 0  # 搜索成功，重置计数
-
-                            # 2. 检测仓库频繁切换
-                            if tool_name == "switch_repo":
-                                repo_switch_count += 1
-                                if repo_switch_count >= 3:
-                                    logger.warning(f"⚠️ 第{repo_switch_count}次切换仓库，性能损耗较大")
 
                         except Exception as e:
                             log_tool_end(tool_name, tool_use.id, tool_status(exc=e),
@@ -3003,7 +3002,102 @@ class AnthropicProvider(AIProvider):
         timeout_msg = "⚠️ 排查过程较复杂，已达到总时间限制。以上是目前的分析结果，如需继续请提供更多信息。" if timeout_mode == "time" else "⚠️ 排查过程较复杂，已达到最大分析轮数。以上是目前的分析结果，如需继续请提供更多信息。"
         return timeout_msg, {"mode": "agentic", "tool_rounds": round_num, "timeout": True}
 
-    def _execute_tool(self, tool_name: str, tool_input: Dict[str, Any], log_tools=None, doc_tools=None) -> Any:
+    @staticmethod
+    def _with_repo_param(schema: List[Dict[str, Any]], repo_names: List[str]) -> List[Dict[str, Any]]:
+        """
+        多仓库时给每个 git 工具加必填 repo 参数（深拷贝，不改全局 GIT_TOOLS_SCHEMA）。
+        工具顺序、名称保持不变。
+        """
+        import copy
+        result: List[Dict[str, Any]] = []
+        for tool in schema:
+            item = copy.deepcopy(tool)
+            input_schema = item.setdefault("input_schema", {"type": "object", "properties": {}})
+            props = input_schema.setdefault("properties", {})
+            props["repo"] = {
+                "type": "string",
+                "enum": list(repo_names),
+                "description": (
+                    "目标代码仓库名（必填）。先按问题点名的产品/客户端/版本，对照 system 里的"
+                    "【可用代码仓库】选定仓库；ref 不指定时取该仓库自己的默认分支"
+                ),
+            }
+            required = input_schema.setdefault("required", [])
+            if "repo" not in required:
+                required.append("repo")
+            result.append(item)
+        return result
+
+    def _route_repo(self, messages: List[Message]) -> Optional[str]:
+        """按本次提问文本确定性定位仓库（只命中唯一仓库才返回）。返回值是局部结果，不写 self。"""
+        if not self.repo_manager:
+            return None
+        text = self._extract_last_user_text(messages)
+        matched = self.repo_manager.match_repos(text)
+        if len(matched) == 1:
+            name, alias = matched[0]
+            logger.info(f"仓库预路由命中: repo={name}, 依据别名={alias}")
+            return name
+        if len(matched) > 1:
+            logger.info(
+                "仓库预路由有歧义，交给模型按 repo 参数选择: "
+                + ", ".join(f"{n}({a})" for n, a in matched)
+            )
+        return None
+
+    @staticmethod
+    def _result_repo(result: Any) -> str:
+        """工具结果里实际使用的仓库名（多仓库时由 _execute_tool 写入），没有则空串"""
+        if isinstance(result, dict):
+            value = result.get("repo")
+            if isinstance(value, str):
+                return value
+        return ""
+
+    def _resolve_git_tools(
+        self, tool_input: Dict[str, Any], repo_scope: Optional[str]
+    ) -> Tuple[Optional[Any], str, Optional[Dict[str, Any]]]:
+        """
+        解析本次工具调用该用哪个仓库的 GitTools。
+
+        多仓库：repo 参数 > 本次请求的路由结果 repo_scope；两者都没有就报错，
+        不静默落到第一个仓库（旧行为：默认仓库是配置第一项，客户端问题被搜到后端）。
+        单仓库/无 manager：沿用 self.git_tools。
+
+        Returns:
+            (git_tools, 仓库名, 错误字典)；出错时 git_tools 为 None
+        """
+        manager = self.repo_manager
+        if not manager or len(manager.names()) <= 1:
+            return self.git_tools, "", None
+        requested = tool_input.get("repo")
+        name = requested.strip() if isinstance(requested, str) and requested.strip() else repo_scope
+        available = manager.names()
+        if not name:
+            return None, "", {
+                "success": False,
+                "error": "missing_repo",
+                "message": "多仓库模式下必须用 repo 参数指定仓库，不会默认落到任何仓库",
+                "available_repos": available,
+            }
+        tools = manager.get(name)
+        if tools is None:
+            return None, "", {
+                "success": False,
+                "error": "unknown_repo",
+                "message": f"仓库 '{name}' 不存在",
+                "available_repos": available,
+            }
+        return tools, name, None
+
+    def _execute_tool(
+        self,
+        tool_name: str,
+        tool_input: Dict[str, Any],
+        log_tools=None,
+        doc_tools=None,
+        repo_scope: Optional[str] = None,
+    ) -> Any:
         """
         执行工具调用，带智能批量优化
 
@@ -3014,6 +3108,8 @@ class AnthropicProvider(AIProvider):
                 由 _send_with_context_agentic 按调用构造后传入；None 表示本轮无日志附件
             doc_tools: 本次调用的 DocTools 实例（从 feishu_docs 缓存读取），
                 由 _send_with_context_agentic 按调用构造后传入；None 表示无文档缓存
+            repo_scope: 本次请求按问题预路由出的仓库名（局部值，经参数传入，不挂 self）；
+                多仓库时模型没带 repo 参数就用它
 
         Returns:
             工具执行结果（可能包含批量扩展的结果）
@@ -3036,43 +3132,48 @@ class AnthropicProvider(AIProvider):
         if not self.git_tools:
             return {"error": "Git 工具未初始化"}
 
-        # 简单直接地执行工具调用
+        git_tools, repo_name, repo_error = self._resolve_git_tools(tool_input, repo_scope)
+        if repo_error is not None:
+            logger.warning(f"代码工具缺少/错误的 repo: tool={tool_name}, error={repo_error.get('error')}")
+            return repo_error
+
+        result = self._run_git_tool(git_tools, tool_name, tool_input)
+        if repo_name and isinstance(result, dict):
+            # 结果里带上实际使用的仓库，模型和日志都能看到"这次查的是哪个仓库"
+            result = {"repo": repo_name, **result}
+        return result
+
+    @staticmethod
+    def _run_git_tool(git_tools: Any, tool_name: str, tool_input: Dict[str, Any]) -> Any:
+        """在指定仓库的 GitTools 上执行一个 git 工具（不读取任何共享状态）"""
         if tool_name == "run_git_command":
-            args = tool_input.get("args", [])
-            return self.git_tools.run_git_command(args)
+            return git_tools.run_git_command(tool_input.get("args", []))
         elif tool_name == "search_code":
-            return self.git_tools.search_code(
+            return git_tools.search_code(
                 query=tool_input["query"],
                 ref=tool_input.get("ref"),
                 path_filter=tool_input.get("path_filter"),
                 context=tool_input.get("context", 0)
             )
         elif tool_name == "find_files":
-            return self.git_tools.find_files(
+            return git_tools.find_files(
                 name_pattern=tool_input["name_pattern"],
                 ref=tool_input.get("ref")
             )
         elif tool_name == "list_refs":
-            return self.git_tools.list_refs(tool_input.get("pattern"))
+            return git_tools.list_refs(tool_input.get("pattern"))
         elif tool_name == "read_file":
-            return self.git_tools.read_file(
+            return git_tools.read_file(
                 path=tool_input["path"],
                 ref=tool_input.get("ref"),
                 start_line=tool_input.get("start_line"),
                 end_line=tool_input.get("end_line")
             )
         elif tool_name == "list_dir":
-            return self.git_tools.list_dir(
+            return git_tools.list_dir(
                 path=tool_input.get("path", ""),
                 ref=tool_input.get("ref")
             )
-        elif tool_name == "switch_repo":
-            if not self.repo_manager:
-                return {"error": "多仓库管理器未初始化"}
-            result_msg = self.repo_manager.switch_repo(tool_input["repo_name"])
-            # 切换后更新当前 git_tools 引用
-            self.git_tools = self.repo_manager.current
-            return {"message": result_msg}
         else:
             return {"error": f"未知工具: {tool_name}"}
 
@@ -3913,7 +4014,7 @@ class AnthropicProvider(AIProvider):
         """
         RAG 模式降级到代码排查模式（_send_with_context_agentic，只读工具）
 
-        防回归（现场 fallback: denied）：降级只走 agentic 的只读工具（git / switch_repo /
+        防回归（现场 fallback: denied）：降级只走 agentic 的只读工具（git /
         log / doc），不涉及任何机器/SSH 运维工具，因此【不要】在这里加运维鉴权。
         曾在此调用 ops_manager.is_authorized，不在运维白名单/授权群的用户直接拿到
         fallback=denied，降级对普通用户全部失效。运维鉴权只在
