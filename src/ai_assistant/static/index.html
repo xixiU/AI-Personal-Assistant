@@ -616,7 +616,7 @@
                         <svg viewBox="0 0 24 24"><path d="M2.01 21L23 12 2.01 3 2 10l15 2-15 2z"/></svg>
                     </button>
                 </div>
-                <input type="file" id="imageInput" accept="image/*,.log,.txt,.out,.err,.sql,.json,.jsonl,.yaml,.yml,.xml,.toml,.properties,.conf,.cfg,.ini,.csv,.tsv,.md,.zip,.tar,.tgz,.gz" multiple hidden>
+                <input type="file" id="imageInput" accept="image/*,.log,.txt,.out,.err,.sql,.json,.jsonl,.yaml,.yml,.xml,.toml,.properties,.conf,.cfg,.ini,.csv,.tsv,.md,.zip,.tar,.tgz,.gz,.7z,.rar" multiple hidden>
             </div>
         </div>
     </main>
@@ -666,7 +666,7 @@
         let isFirstMessage = true;
 
         // ---- 日志文件上传约束（与后端 LogFileManager 保持一致）----
-        const LOG_FILE_EXTS = ['.log', '.txt', '.out', '.err', '.sql', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.toml', '.properties', '.conf', '.cfg', '.ini', '.csv', '.tsv', '.md', '.zip', '.tar', '.tar.gz', '.tgz', '.gz'];
+        const LOG_FILE_EXTS = ['.log', '.txt', '.out', '.err', '.sql', '.json', '.jsonl', '.yaml', '.yml', '.xml', '.toml', '.properties', '.conf', '.cfg', '.ini', '.csv', '.tsv', '.md', '.zip', '.tar', '.tar.gz', '.tgz', '.gz', '.7z', '.rar'];
         const MAX_FILE_SIZE = 50 * 1024 * 1024;   // 单文件 50MB
         const MAX_FILE_COUNT = 5;                 // 单次最多 5 个
         // 单次所选文件总大小上限（原始字节）。必须保证 base64 膨胀（×4/3）后，

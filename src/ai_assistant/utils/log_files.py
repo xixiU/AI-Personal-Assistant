@@ -27,6 +27,19 @@ from loguru import logger
 
 from ai_assistant.utils.text_stream import is_binary
 
+# 可选的压缩格式支持（py7zr 用于 .7z，rarfile 用于 .rar）
+try:
+    import py7zr
+    _HAS_7Z = True
+except ImportError:
+    _HAS_7Z = False
+
+try:
+    import rarfile
+    _HAS_RAR = True
+except ImportError:
+    _HAS_RAR = False
+
 # 内置默认白名单：运维排查常见的文本格式 + 日志压缩包。
 # 配置项 log_files.extra_ext（以及旧键 allowed_ext）只会在此基础上**追加**，不会覆盖。
 # 防回归：旧实现是 `allowed_ext or 默认`，config 一写就整体替换默认，config 漏写
@@ -45,7 +58,7 @@ _DEFAULT_TEXT_EXT = [
     ".csv", ".tsv", ".md",
 ]
 # 压缩包：落地后解压，不读正文。.gz 覆盖 logrotate 产出的 app.log.1.gz 等单文件压缩。
-_ARCHIVE_EXT = [".zip", ".tar", ".tar.gz", ".tgz", ".gz"]
+_ARCHIVE_EXT = [".zip", ".tar", ".tar.gz", ".tgz", ".gz", ".7z", ".rar"]
 _DEFAULT_ALLOWED_EXT = _DEFAULT_TEXT_EXT + _ARCHIVE_EXT
 
 # 配置中扩展名条目的合法形态：一段或多段 ".字母数字"，如 .sql、.tar.gz
@@ -562,6 +575,146 @@ class LogFileManager:
         extracted = [] if is_binary(target, 8192) else [target]
         logger.info(f"gz 已解压: {gz_path} → {target}, 文本 {len(extracted)} 个")
         return out_dir, extracted
+
+    def extract_7z(self, path: str) -> Tuple[Optional[str], List[str]]:
+        """
+        解压 .7z 到同名子目录，带路径穿越与解压炸弹防护。
+
+        依赖 py7zr（纯 Python 实现，无需外部工具）。未安装时优雅降级并记录告警。
+
+        Args:
+            path: 7z 文件路径
+
+        Returns:
+            (解压目录, 解压出的文本日志文件路径列表)；失败时 (None, [])
+        """
+        if not _HAS_7Z:
+            logger.warning("缺少 py7zr 库，无法解压 .7z 文件（pip install py7zr）")
+            return None, []
+
+        out_dir = os.path.splitext(path)[0] + "_unzipped"
+        extracted: List[str] = []
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            out_root = os.path.abspath(out_dir)
+
+            with py7zr.SevenZipFile(path, mode="r") as zf:
+                infos = zf.list()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    logger.warning(f"7z 条目过多({len(infos)})，只处理前 {_ZIP_MAX_ENTRIES} 个")
+                    infos = infos[:_ZIP_MAX_ENTRIES]
+
+                total = 0
+                safe_targets: List[str] = []
+                for info in infos:
+                    if info.is_directory:
+                        continue
+                    # 路径穿越防护：拒绝绝对路径与 ../ 穿越
+                    name = info.filename.replace("\\", "/")
+                    if name.startswith("/") or ".." in name.split("/"):
+                        logger.warning(f"跳过可疑 7z 条目（路径穿越）: {info.filename}")
+                        continue
+
+                    # 解压炸弹防护：累加解压后大小
+                    total += info.uncompressed or 0
+                    if total > _ZIP_MAX_TOTAL_BYTES:
+                        logger.warning("7z 解压总量超过上限，停止解压（疑似解压炸弹）")
+                        break
+
+                    target = os.path.abspath(os.path.join(out_root, name))
+                    if not target.startswith(out_root + os.sep) and target != out_root:
+                        logger.warning(f"跳过越界 7z 条目: {info.filename}")
+                        continue
+
+                    safe_targets.append(info.filename)
+
+                if safe_targets:
+                    # 仅提取通过校验的条目，避免 py7zr 直接写越界路径
+                    zf.extract(path=out_dir, targets=safe_targets)
+
+            # 遍历解压目录收集文本日志（与 zip 解压保持一致）
+            for root, _dirs, files in os.walk(out_dir):
+                for fname in files:
+                    fpath = os.path.join(root, fname)
+                    if self._is_text_log(fpath):
+                        extracted.append(fpath)
+
+            logger.info(f"7z 已解压: {path} → {out_dir}, 文本日志 {len(extracted)} 个")
+            return out_dir, extracted
+        except Exception as e:
+            logger.warning(f"7z 解压失败: path={path}, error={e}")
+            return None, []
+
+    def extract_rar(self, rar_path: str) -> Tuple[Optional[str], List[str]]:
+        """
+        解压 .rar 到同名子目录，带路径穿越与解压炸弹防护。
+
+        依赖 rarfile 库（纯 Python）+ 系统已安装的 unrar/bsdtar 工具；
+        未安装库或缺少外部解压工具时优雅降级并记录告警。
+
+        Args:
+            rar_path: rar 文件路径
+
+        Returns:
+            (解压目录, 解压出的文本日志文件路径列表)；失败时 (None, [])
+        """
+        if not _HAS_RAR:
+            logger.warning("缺少 rarfile 库，无法解压 .rar 文件（pip install rarfile）")
+            return None, []
+
+        if not rarfile.is_rarfile(rar_path):
+            logger.warning(f"不是有效的 rar 文件: {rar_path}")
+            return None, []
+
+        out_dir = os.path.splitext(rar_path)[0] + "_unzipped"
+        extracted: List[str] = []
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            out_root = os.path.abspath(out_dir)
+            total = 0
+            with rarfile.RarFile(rar_path) as rf:
+                infos = rf.infolist()
+                if len(infos) > _ZIP_MAX_ENTRIES:
+                    logger.warning(f"rar 条目过多({len(infos)})，只处理前 {_ZIP_MAX_ENTRIES} 个")
+                    infos = infos[:_ZIP_MAX_ENTRIES]
+
+                for info in infos:
+                    if info.is_dir():
+                        continue
+                    # 符号链接防护（若 rar 条目为符号链接则跳过）
+                    if getattr(info, "is_symlink", lambda: False)():
+                        logger.warning(f"跳过符号链接 rar 条目: {info.filename}")
+                        continue
+
+                    # 路径穿越防护：拒绝绝对路径与 ../ 穿越
+                    name = info.filename.replace("\\", "/")
+                    if name.startswith("/") or ".." in name.split("/"):
+                        logger.warning(f"跳过可疑 rar 条目（路径穿越）: {info.filename}")
+                        continue
+
+                    # 解压炸弹防护：累加大小
+                    total += info.file_size
+                    if total > _ZIP_MAX_TOTAL_BYTES:
+                        logger.warning("rar 解压总量超过上限，停止解压（疑似解压炸弹）")
+                        break
+
+                    target = os.path.abspath(os.path.join(out_root, name))
+                    # 双重校验：解析后的目标必须仍在 out_root 内
+                    if not target.startswith(out_root + os.sep) and target != out_root:
+                        logger.warning(f"跳过越界 rar 条目: {info.filename}")
+                        continue
+
+                    os.makedirs(os.path.dirname(target), exist_ok=True)
+                    with rf.open(info) as src, open(target, "wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    if self._is_text_log(target):
+                        extracted.append(target)
+
+            logger.info(f"rar 已解压: {rar_path} → {out_dir}, 文本日志 {len(extracted)} 个")
+            return out_dir, extracted
+        except Exception as e:
+            logger.warning(f"rar 解压失败: path={rar_path}, error={e}")
+            return None, []
 
     def _is_text_log(self, path: str) -> bool:
         """

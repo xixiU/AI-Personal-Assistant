@@ -20,6 +20,8 @@ numpy<2  # 兼容 onnxruntime <1.18.0（用 NumPy 1.x 编译）
 cryptography>=41.0.0  # 运维操作密码加密
 paramiko>=3.0.0  # SSH 连接（运维操作）
 pyjwt>=2.8.0  # JWT Token 认证（API 接口）
+py7zr>=0.20.0  # .7z 压缩包解压（日志附件）
+rarfile>=4.0  # .rar 压缩包解压（日志附件，需系统安装 unrar/bsdtar）
 
 # 数据库依赖
 sqlalchemy>=2.0.0,<3  # ORM 框架

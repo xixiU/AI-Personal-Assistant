@@ -987,6 +987,34 @@ class WebhookServer:
                         f"这是一个压缩包，已解压到 {out_dir or path}，未发现文本日志文件。"
                     ),
                 }))
+            elif path.lower().endswith(".7z"):
+                out_dir, extracted = manager.extract_7z(path)
+                listing = "\n".join(f"- {p}" for p in extracted[:50])
+                contents.append(Content(type="log_file", data={
+                    "name": safe_name,
+                    "path": out_dir or path,
+                    "text": "",
+                    "note": (
+                        f"这是一个 7z 压缩包，已解压到本地目录 {out_dir or path}。"
+                        f"其中文本日志 {len(extracted)} 个：\n{listing}"
+                        if extracted else
+                        f"这是一个 7z 压缩包，已解压到 {out_dir or path}，未发现文本日志文件。"
+                    ),
+                }))
+            elif path.lower().endswith(".rar"):
+                out_dir, extracted = manager.extract_rar(path)
+                listing = "\n".join(f"- {p}" for p in extracted[:50])
+                contents.append(Content(type="log_file", data={
+                    "name": safe_name,
+                    "path": out_dir or path,
+                    "text": "",
+                    "note": (
+                        f"这是一个 rar 压缩包，已解压到本地目录 {out_dir or path}。"
+                        f"其中文本日志 {len(extracted)} 个：\n{listing}"
+                        if extracted else
+                        f"这是一个 rar 压缩包，已解压到 {out_dir or path}，未发现文本日志文件。"
+                    ),
+                }))
             elif manager.is_gzip_single(path):
                 # 单文件 .gz（如 app.log.1.gz）：先解压，不能按文本读 gzip 二进制
                 out_dir, extracted = manager.extract_gz(path)
@@ -1115,7 +1143,7 @@ class WebhookServer:
             ]
         }
 
-        files 仅接受 .log/.txt/.out/.err/.zip，单文件大小上限由 LogFileManager
+        files 仅接受白名单扩展名（日志文本与常见压缩包），单文件大小上限由 LogFileManager
         配置决定（默认 50MB）。带日志文件的提问会自动进入代码排查（Agentic）模式。
 
         响应格式：

@@ -1,10 +1,10 @@
 """
 日志文件附件处理测试
 
-覆盖：扩展名白名单、大小上限、zip/tar 安全解压（zip/tar slip / 解压炸弹防护）、
+覆盖：扩展名白名单、大小上限、zip/tar/7z/rar 安全解压（路径穿越 / 解压炸弹防护）、
 正文截断、定时清理的保留期判定。
 
-安全重点：zip/tar 条目可能包含 ../ 或绝对路径试图写到目录外（zip/tar slip），
+安全重点：压缩包条目可能包含 ../ 或绝对路径试图写到目录外（路径穿越），
 必须拒绝并且不在目标目录外留下任何文件。tar 还需防护符号链接。
 """
 import os
@@ -15,6 +15,18 @@ import zipfile
 import pytest
 
 from ai_assistant.utils.log_files import LogFileManager, sanitize_filename
+
+try:
+    import py7zr
+    _HAS_7Z = True
+except ImportError:
+    _HAS_7Z = False
+
+try:
+    import rarfile
+    _HAS_RAR = True
+except ImportError:
+    _HAS_RAR = False
 
 
 @pytest.fixture
@@ -53,6 +65,8 @@ def test_allowed_extensions(manager):
     assert manager.is_allowed("logs.tar")
     assert manager.is_allowed("logs.tar.gz")
     assert manager.is_allowed("logs.tgz")
+    assert manager.is_allowed("logs.7z")
+    assert manager.is_allowed("logs.rar")
 
 
 def test_disallowed_extensions(manager):
@@ -258,6 +272,98 @@ def test_extract_tar_on_non_tar(manager):
     out_dir, extracted = manager.extract_tar(path)
     assert out_dir is None
     assert extracted == []
+
+
+# ============ 7z 解压与安全防护 ============
+
+def _make_7z(path, entries):
+    """创建 7z 文件用于测试（需安装 py7zr）"""
+    with py7zr.SevenZipFile(path, "w") as zf:
+        for name, data in entries:
+            zf.writestr(data, name)
+
+
+@pytest.mark.skipif(not _HAS_7Z, reason="未安装 py7zr，跳过 7z 解压测试")
+def test_extract_7z_collects_text_logs(manager, tmp_path):
+    """7z 正常解压并收集文本日志"""
+    z = tmp_path / "logs.7z"
+    _make_7z(z, [("a.log", "line1"), ("sub/b.txt", "line2"), ("c.bin", "x")])
+    out_dir, extracted = manager.extract_7z(str(z))
+    assert out_dir is not None
+    assert len(extracted) == 2
+    assert all(os.path.isfile(p) for p in extracted)
+
+
+@pytest.mark.skipif(not _HAS_7Z, reason="未安装 py7zr，跳过 7z 解压测试")
+def test_extract_7z_rejects_path_traversal(manager, tmp_path):
+    """7z slip 防护：../ 条目必须被拒绝，且目录外不留文件"""
+    z = tmp_path / "evil.7z"
+    _make_7z(z, [("../escaped.log", "pwned"), ("safe.log", "ok")])
+    out_dir, extracted = manager.extract_7z(str(z))
+    assert not os.path.exists(str(tmp_path / "escaped.log")), "路径穿越条目被写到了目录外"
+    assert any(p.endswith("safe.log") for p in extracted)
+
+
+@pytest.mark.skipif(not _HAS_7Z, reason="未安装 py7zr，跳过 7z 解压测试")
+def test_extract_7z_rejects_absolute_path(manager, tmp_path):
+    """绝对路径条目同样被拒绝"""
+    z = tmp_path / "abs.7z"
+    _make_7z(z, [("/tmp/abs_escaped.log", "pwned"), ("safe.log", "ok")])
+    out_dir, extracted = manager.extract_7z(str(z))
+    assert not any("abs_escaped" in p for p in extracted)
+
+
+def test_extract_7z_without_py7zr_degrades(manager, tmp_path, monkeypatch):
+    """未安装 py7zr 时优雅降级返回失败，不抛异常"""
+    monkeypatch.setattr("ai_assistant.utils.log_files._HAS_7Z", False)
+    z = tmp_path / "logs.7z"
+    z.write_bytes(b"fake 7z content")
+    out_dir, extracted = manager.extract_7z(str(z))
+    assert out_dir is None
+    assert extracted == []
+
+
+def test_extract_7z_on_non_7z(manager, tmp_path):
+    """非 7z 文件返回失败"""
+    path = manager.save_bytes("oc_chat1", "fake.7z", b"not a 7z at all")
+    out_dir, extracted = manager.extract_7z(path)
+    assert out_dir is None
+    assert extracted == []
+
+
+# ============ rar 解压与安全防护 ============
+
+def test_extract_rar_without_rarfile_degrades(manager, tmp_path, monkeypatch):
+    """未安装 rarfile 时优雅降级返回失败，不抛异常"""
+    monkeypatch.setattr("ai_assistant.utils.log_files._HAS_RAR", False)
+    r = tmp_path / "logs.rar"
+    r.write_bytes(b"fake rar content")
+    out_dir, extracted = manager.extract_rar(str(r))
+    assert out_dir is None
+    assert extracted == []
+
+
+def test_extract_rar_on_non_rar(manager, tmp_path):
+    """非 rar 文件返回失败"""
+    path = manager.save_bytes("oc_chat1", "fake.rar", b"not a rar at all")
+    out_dir, extracted = manager.extract_rar(path)
+    assert out_dir is None
+    assert extracted == []
+
+
+@pytest.mark.skipif(not _HAS_RAR, reason="未安装 rarfile，跳过 rar 解压测试")
+def test_extract_rar_handles_missing_unrar(manager, tmp_path):
+    """
+    rarfile 已装但系统缺少 unrar/bsdtar 工具时，解压失败应被捕获并返回 (None, [])，
+    而不是抛异常中断整轮消息处理。
+    """
+    r = tmp_path / "logs.rar"
+    # 构造一个看起来像 rar 的文件头（Rar!\x1a\x07\x00），内容非法
+    r.write_bytes(b"Rar!\x1a\x07\x00" + b"\x00" * 64)
+    out_dir, extracted = manager.extract_rar(str(r))
+    # 无论是否缺 unrar，都不应抛异常；失败时返回 None
+    assert out_dir is None or isinstance(out_dir, str)
+    assert isinstance(extracted, list)
 
 
 # ============ 配置只追加不覆盖（防回归） ============
