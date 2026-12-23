@@ -83,6 +83,21 @@
         wordcloud: async function (days) {
             var res = await App.get('/api/admin/wordcloud' + App.qs({ days: days }));
             return res.data || [];
+        },
+
+        // ---------- 知识库引用洞察 ----------
+        /**
+         * data: {range_days, range_start, total_records,
+         *        fallback:{rag_requests, fallback_attempted, fallback_success, fallback_rate, outcomes, reasons},
+         *        zero_doc:{total_records, distinct_queries, queries},
+         *        mode_feedback:{modes, dedupe_rule, raw_feedback_count, deduped_feedback_count},
+         *        errors:{total, distribution},
+         *        doc_references:{records_with_docs, total_references, top, catalog_available, catalog_size, never_referenced, never_referenced_count},
+         *        disliked_docs:{disliked_records, docs, recent}}
+         */
+        kbInsights: async function (days) {
+            var res = await App.get('/api/admin/kb-insights' + App.qs({ days: days }));
+            return res.data || {};
         }
     };
 

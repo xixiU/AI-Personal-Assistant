@@ -14,17 +14,23 @@ admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 
 # 全局变量（由 webhook_server 注入）
 _user_manager = None
+_kb_insights = None
+_doc_manager = None
 
 
-def init_admin(user_manager):
+def init_admin(user_manager, kb_insights=None, doc_manager=None):
     """
     初始化管理员模块
 
     Args:
         user_manager: UserManager 实例
+        kb_insights: KBInsightsQuery 实例（知识库引用洞察统计）
+        doc_manager: FeishuDocManager 实例（全量文档清单，用于"从未被引用"统计）
     """
-    global _user_manager
+    global _user_manager, _kb_insights, _doc_manager
     _user_manager = user_manager
+    _kb_insights = kb_insights
+    _doc_manager = doc_manager
     logger.info("管理员模块初始化完成")
 
 
@@ -464,6 +470,51 @@ def get_stats():
 
     except Exception as e:
         logger.error(f"查询管理后台统计异常: {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/kb-insights', methods=['GET'])
+def get_kb_insights():
+    """
+    获取知识库引用洞察统计
+
+    请求参数：
+    - days: 统计最近 N 天（可选，1-365，默认 7）
+
+    响应 data 包含 6 项：
+    - fallback: RAG 降级到代码排查的比例与原因分布
+    - zero_doc: 检索到 0 篇文档的问题清单（知识库盲区）
+    - mode_feedback: RAG 与代码排查/运维模式的点踩率对比（按 record_id + user_id 去重）
+    - errors: AI 调用失败原因分布
+    - doc_references: 文档引用频次排行、从未被引用的文档
+    - disliked_docs: 点踩关联到的文档
+    """
+    try:
+        days = request.args.get('days', 7, type=int)
+        if days < 1 or days > 365:
+            return jsonify(error_response("天数必须在 1-365 之间", "INVALID_PARAMETER")), 400
+
+        if not _kb_insights:
+            return jsonify(error_response("知识库洞察服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        catalog = None
+        if _doc_manager is not None:
+            try:
+                catalog = _doc_manager.get_known_doc_catalog()
+            except Exception as e:
+                # 清单读取失败不影响其余统计，仅"从未被引用"不可用
+                logger.warning(f"读取知识库文档清单失败（跳过从未被引用统计）: {e}")
+                catalog = None
+
+        data = _kb_insights.get_overview(days=days, catalog=catalog)
+        logger.info(
+            f"查询知识库引用洞察: days={days}, total_records={data.get('total_records')}, "
+            f"catalog_size={data.get('doc_references', {}).get('catalog_size', 0)}"
+        )
+        return jsonify(success_response(data)), 200
+
+    except Exception as e:
+        logger.error(f"查询知识库引用洞察异常: {e}", exc_info=True)
         return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
 
 

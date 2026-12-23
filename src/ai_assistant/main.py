@@ -473,7 +473,8 @@ class AIAssistant:
             if self.user_manager and self.chat_history:
                 self.webhook_server.set_api_components(
                     self.user_manager,
-                    self.chat_history
+                    self.chat_history,
+                    self.doc_manager,
                 )
                 logger.info("账号体系已注入 webhook 服务器")
             else:

@@ -30,6 +30,21 @@
                 grid-template-columns: 1fr;
             }
         }
+
+        /* 知识库引用洞察：内层面板（避免嵌套 .card 的上下间距/阴影） */
+        .kb-panel {
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            background: var(--surface);
+            min-width: 0;
+        }
+        .kb-panel + .kb-panel { margin-top: 0; }
+        #kbInsightsCard .stats { margin-bottom: 16px; }
+        #kbInsightsCard .grid-2 { margin-bottom: 16px; }
+        #kbInsightsCard .hint { font-size: 12px; color: var(--text-3); }
+        #kbInsightsCard table.table td { word-break: break-word; }
+        #kbInsightsCard table.table a { color: var(--primary); text-decoration: none; }
+        #kbInsightsCard table.table a:hover { text-decoration: underline; }
     </style>
 </head>
 <body data-scope="admin">
@@ -101,6 +116,88 @@
                 </div>
             </div>
             -->
+
+            <div class="card" id="kbInsightsCard">
+                <div class="card-head">
+                    <h2>知识库引用洞察</h2>
+                    <span class="hint" id="kbRangeText"></span>
+                </div>
+                <div class="card-body">
+                    <div class="stats">
+                        <div class="stat"><div class="label">RAG 降级率</div><div class="value" id="kbFallbackRate">-</div><div class="sub" id="kbFallbackDetail">-</div></div>
+                        <div class="stat"><div class="label">零文档提问</div><div class="value" id="kbZeroDoc">-</div><div class="sub" id="kbZeroDocDetail">-</div></div>
+                        <div class="stat"><div class="label">AI 调用失败</div><div class="value" id="kbErrors">-</div><div class="sub">timeout / refusal 等</div></div>
+                        <div class="stat"><div class="label">已引用文档</div><div class="value" id="kbDocs">-</div><div class="sub" id="kbDocsDetail">-</div></div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>RAG 降级原因分布</h2></div>
+                            <div class="card-body"><div class="bar-list" id="kbFallbackReasons"><div class="empty">加载中…</div></div></div>
+                        </div>
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>AI 调用失败原因分布</h2></div>
+                            <div class="card-body"><div class="bar-list" id="kbErrorReasons"><div class="empty">加载中…</div></div></div>
+                        </div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>模式点踩率对比</h2></div>
+                            <div class="card-body">
+                                <div class="table-wrap">
+                                    <table class="table">
+                                        <thead><tr><th>模式</th><th>记录数</th><th>去重点赞</th><th>去重点踩</th><th>点踩率</th><th>每记录点踩</th></tr></thead>
+                                        <tbody id="kbModeFeedbackRows"><tr><td colspan="6" class="empty">加载中…</td></tr></tbody>
+                                    </table>
+                                </div>
+                                <div class="hint" id="kbDedupeHint" style="margin-top:8px"></div>
+                            </div>
+                        </div>
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>点踩关联文档 Top</h2></div>
+                            <div class="card-body">
+                                <div class="table-wrap">
+                                    <table class="table">
+                                        <thead><tr><th>文档</th><th>点踩记录</th><th>被检索次数</th><th>点踩率</th></tr></thead>
+                                        <tbody id="kbDislikedDocRows"><tr><td colspan="4" class="empty">加载中…</td></tr></tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="grid-2">
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>文档引用频次排行</h2></div>
+                            <div class="card-body">
+                                <div class="table-wrap">
+                                    <table class="table">
+                                        <thead><tr><th>文档</th><th>引用次数</th><th>最近引用</th></tr></thead>
+                                        <tbody id="kbDocTopRows"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="kb-panel">
+                            <div class="card-head"><h2>从未被引用的文档</h2></div>
+                            <div class="card-body"><div class="bar-list" id="kbNeverReferenced"><div class="empty">加载中…</div></div></div>
+                        </div>
+                    </div>
+
+                    <div class="kb-panel">
+                        <div class="card-head"><h2>知识库盲区：检索到 0 篇文档的问题</h2></div>
+                        <div class="card-body">
+                            <div class="table-wrap">
+                                <table class="table">
+                                    <thead><tr><th>问题</th><th>次数</th><th>模式</th><th>降级原因</th><th>最近出现</th></tr></thead>
+                                    <tbody id="kbZeroDocRows"><tr><td colspan="5" class="empty">加载中…</td></tr></tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            </div>
 
             <div class="card">
                 <div class="card-head">

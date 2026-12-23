@@ -1034,25 +1034,33 @@ class AIProvider(ABC):
         Returns:
             AI 生成的回复文本
         """
-        doc_context = self._get_doc_context(messages)
+        doc_context, _docs_meta = self._get_doc_context(messages)
         return self._send_with_context(messages, doc_context, session_id)
 
-    def _get_doc_context(self, messages: List[Message]) -> str:
+    def _get_doc_context(self, messages: List[Message]) -> Tuple[str, List[Dict[str, Any]]]:
         """
         统一的文档检索逻辑。异常（DocIndexingInProgressError）向上抛出。
+
+        Returns:
+            Tuple[str, List[Dict[str, Any]]]: (文档内容字符串, 文档元数据列表)
         """
         if not self.doc_manager:
-            return ""
+            return "", []
         last_user_text = self._extract_last_user_text(messages)
         if not last_user_text:
-            return ""
+            return "", []
         try:
-            return self.doc_manager.get_documents_by_query(last_user_text)
+            result = self.doc_manager.get_documents_by_query(last_user_text)
         except DocIndexingInProgressError:
             raise
         except Exception as e:
             logger.warning(f"文档获取失败，降级到无文档模式: {e}")
-            return ""
+            return "", []
+        # 兼容旧返回（纯字符串）与单测 mock：统一成 (doc_context, docs_meta)
+        if isinstance(result, tuple) and len(result) == 2:
+            doc_context, docs_meta = result
+            return doc_context or "", list(docs_meta or [])
+        return result or "", []
 
     @staticmethod
     def _extract_last_user_text(messages: List[Message]) -> str:
@@ -1257,7 +1265,7 @@ class AIProvider(ABC):
                 self._resolve_recent_history,
                 last_user_text, user_id, session_id, source, message_id, context_key,
             )
-        doc_future: Optional["Future[str]"] = (
+        doc_future: Optional["Future[Tuple[str, List[Dict[str, Any]]]]"] = (
             submit_precall(self._get_doc_context, messages) if uses_template else None
         )
 
@@ -1307,7 +1315,15 @@ class AIProvider(ABC):
 
         # 汇合 3：文档检索。DocIndexingInProgressError 必须原样上抛（main.py 依赖它做延迟重试），
         # 其他异常已在 _get_doc_context 内降级为空文档，这里不再吞。
-        doc_context = doc_future.result() if doc_future is not None else ""
+        # 文档元数据随 doc_future 返回值作为局部变量传下去，不挂 self（provider 单例并发调用）。
+        doc_context: str = ""
+        retrieved_docs: List[Dict[str, Any]] = []
+        if doc_future is not None:
+            doc_result = doc_future.result()
+            if isinstance(doc_result, tuple) and len(doc_result) == 2:
+                doc_context, retrieved_docs = doc_result
+            else:
+                doc_context = doc_result or ""
 
         # 注入相关历史：作为独立的 user/assistant 轮次插在最后一条 user 消息之前。
         # 不拼进当前消息文本：模式判定（/运维、斜杠指令等）看的是当前消息开头。
@@ -1331,6 +1347,11 @@ class AIProvider(ABC):
         else:
             reply = result
             metadata = {}
+
+        # 本次检索命中且真正注入 prompt 的文档元数据（title/url/token/score），供
+        # 后台统计文档引用频次 / 点踩关联文档。Operations 模式不注入 doc_context，不计入。
+        if isinstance(metadata, dict) and retrieved_docs and metadata.get("mode") != "operations":
+            metadata.setdefault("retrieved_docs", retrieved_docs)
 
         # 敏感信息脱敏：这是所有 Provider、所有来源（feishu/wechat/web）、
         # Agentic 与 RAG 两种模式回复的唯一公共汇合点。在此统一遮蔽账号密码、

@@ -120,6 +120,202 @@
         }
     }
 
+    // ---------- 知识库引用洞察 ----------
+    var MODE_TEXT = {
+        rag: 'RAG 知识库',
+        agentic: '代码排查',
+        operations: '运维模式',
+        normal: '普通对话',
+        blocked: '安全拦截',
+        unknown: '未知'
+    };
+    var ERROR_TEXT = {
+        timeout: '请求超时',
+        connection: '连接失败',
+        refusal: '模型拒答 (refusal)',
+        auth: '认证失败',
+        quota: '额度/余额不足',
+        rate_limit: '限流',
+        server: '服务端错误',
+        api: 'API 错误',
+        exception: '异常',
+        not_initialized: '工具未初始化',
+        unauthorized: '无运维权限'
+    };
+    var REASON_TEXT = {
+        no_docs_retrieved: '未检索到文档',
+        answer_quality_insufficient: '回答质量不足',
+        refusal_after_retry: '拒答重试后仍失败',
+        no_relevant_docs: '无相关文档'
+    };
+
+    function modeLabel(m) { return MODE_TEXT[m] || m; }
+    function errorLabel(e) { return ERROR_TEXT[e] || e; }
+    function reasonLabel(r) { return REASON_TEXT[r] || r; }
+
+    function docLink(title, url, token) {
+        var label = esc(title || token || '（无标题）');
+        if (url && /^https?:\/\//i.test(url)) {
+            return '<a href="' + esc(url) + '" target="_blank" rel="noopener">' + label + '</a>';
+        }
+        return label;
+    }
+
+    function renderBars(hostId, items, labelFn) {
+        var host = $(hostId);
+        if (!host) return;
+        host.innerHTML = '';
+        if (!items || !items.length) {
+            host.innerHTML = '<div class="empty">暂无数据</div>';
+            return;
+        }
+        var max = Math.max.apply(null, items.map(function (i) { return +i.count || 0; })) || 1;
+        items.forEach(function (it) {
+            var row = document.createElement('div');
+            row.className = 'row';
+            var q = document.createElement('div');
+            q.className = 'q';
+            q.textContent = labelFn(it);
+            q.title = labelFn(it);
+            var n = document.createElement('div');
+            n.className = 'n';
+            n.textContent = it.count;
+            var track = document.createElement('div');
+            track.className = 'track';
+            var fill = document.createElement('div');
+            fill.className = 'fill';
+            fill.style.width = (100 * (+it.count || 0) / max) + '%';
+            track.appendChild(fill);
+            row.appendChild(q); row.appendChild(n); row.appendChild(track);
+            host.appendChild(row);
+        });
+    }
+
+    function renderKbInsights(d) {
+        var fb = d.fallback || {};
+        var zero = d.zero_doc || {};
+        var errors = d.errors || {};
+        var refs = d.doc_references || {};
+        var mf = d.mode_feedback || {};
+        var disliked = d.disliked_docs || {};
+
+        $('kbRangeText').textContent = d.total_records != null
+            ? ('近 ' + d.range_days + ' 天 · ' + fmtNum(d.total_records) + ' 条问答')
+            : '';
+
+        // 1. RAG 降级
+        $('kbFallbackRate').textContent = fmtRate(fb.fallback_rate);
+        $('kbFallbackDetail').textContent = '尝试 ' + fmtNum(fb.fallback_attempted) +
+            '（' + fmtRate(fb.fallback_attempt_rate) + '）/ 成功 ' + fmtNum(fb.fallback_success) +
+            ' / RAG 请求 ' + fmtNum(fb.rag_requests);
+        renderBars('kbFallbackReasons', fb.reasons || [], function (it) {
+            return reasonLabel(it.reason);
+        });
+
+        // 2. 零文档盲区
+        $('kbZeroDoc').textContent = fmtNum(zero.total_records);
+        $('kbZeroDocDetail').textContent = '去重问题 ' + fmtNum(zero.distinct_queries) + ' 个';
+        var zeroRows = zero.queries || [];
+        $('kbZeroDocRows').innerHTML = zeroRows.length ? zeroRows.map(function (q) {
+            return '<tr>' +
+                '<td><div class="clip" title="' + esc(q.query) + '">' + esc(q.query) + '</div></td>' +
+                '<td>' + fmtNum(q.count) + '</td>' +
+                '<td>' + esc(modeLabel(q.mode)) + '</td>' +
+                '<td>' + esc(q.reason ? reasonLabel(q.reason) : '-') + '</td>' +
+                '<td>' + esc(q.last_time || '-') + '</td>' +
+                '</tr>';
+        }).join('') : '<tr><td colspan="5" class="empty">暂无数据</td></tr>';
+
+        // 3. 模式点踩率对比（按 record_id + user_id 去重）
+        var modes = mf.modes || {};
+        var modeKeys = Object.keys(modes).sort(function (a, b) {
+            return (modes[b].records || 0) - (modes[a].records || 0);
+        });
+        $('kbModeFeedbackRows').innerHTML = modeKeys.length ? modeKeys.map(function (m) {
+            var x = modes[m];
+            return '<tr>' +
+                '<td>' + esc(modeLabel(m)) + '</td>' +
+                '<td>' + fmtNum(x.records) + '</td>' +
+                '<td>' + fmtNum(x.unique_likes) + '</td>' +
+                '<td>' + fmtNum(x.unique_dislikes) +
+                    (x.raw_dislikes > x.unique_dislikes ? ' <span class="badge amber" title="去重前原始点踩数">原始 ' + fmtNum(x.raw_dislikes) + '</span>' : '') +
+                '</td>' +
+                '<td>' + fmtRate(x.dislike_rate) + '</td>' +
+                '<td>' + fmtRate(x.dislike_per_record) + '</td>' +
+                '</tr>';
+        }).join('') : '<tr><td colspan="6" class="empty">暂无数据</td></tr>';
+        $('kbDedupeHint').textContent = (mf.dedupe_rule || '') +
+            (mf.raw_feedback_count != null
+                ? '（原始反馈 ' + fmtNum(mf.raw_feedback_count) + ' 条，去重后 ' + fmtNum(mf.deduped_feedback_count) + ' 条）'
+                : '');
+
+        // 4. AI 调用失败原因
+        $('kbErrors').textContent = fmtNum(errors.total);
+        renderBars('kbErrorReasons', errors.distribution || [], function (it) {
+            var byMode = it.by_mode || {};
+            var parts = Object.keys(byMode).map(function (m) { return modeLabel(m) + ' ' + byMode[m]; });
+            return errorLabel(it.error) + (parts.length ? '（' + parts.join('，') + '）' : '');
+        });
+
+        // 5. 文档引用
+        $('kbDocs').textContent = fmtNum(refs.total_references);
+        $('kbDocsDetail').textContent = '涉及 ' + fmtNum(refs.records_with_docs) + ' 条问答' +
+            (refs.catalog_available ? ' / 知识库 ' + fmtNum(refs.catalog_size) + ' 篇' : ' / 文档清单不可用');
+        var topDocs = refs.top || [];
+        $('kbDocTopRows').innerHTML = topDocs.length ? topDocs.map(function (doc) {
+            return '<tr>' +
+                '<td>' + docLink(doc.title, doc.url, doc.token) + '</td>' +
+                '<td>' + fmtNum(doc.count) + '</td>' +
+                '<td>' + esc(doc.last_time || '-') + '</td>' +
+                '</tr>';
+        }).join('') : '<tr><td colspan="3" class="empty">暂无引用数据（需采集 retrieved_docs 后才产生）</td></tr>';
+
+        var never = refs.never_referenced || [];
+        if (!refs.catalog_available) {
+            $('kbNeverReferenced').innerHTML = '<div class="empty">知识库文档清单不可用</div>';
+        } else if (!never.length) {
+            $('kbNeverReferenced').innerHTML = '<div class="empty">' +
+                (refs.catalog_size ? '全部文档均有引用' : '暂无数据') + '</div>';
+        } else {
+            var neverHtml = '<div class="hint" style="margin-bottom:8px">共 ' +
+                fmtNum(refs.never_referenced_count) + ' 篇（最多显示 ' + never.length + ' 篇）</div>';
+            neverHtml += never.map(function (doc) {
+                return '<div style="padding:4px 0;font-size:13px">' + docLink(doc.title, doc.url, doc.token) + '</div>';
+            }).join('');
+            $('kbNeverReferenced').innerHTML = neverHtml;
+        }
+
+        // 6. 点踩关联文档
+        var dDocs = disliked.docs || [];
+        $('kbDislikedDocRows').innerHTML = dDocs.length ? dDocs.map(function (doc) {
+            return '<tr>' +
+                '<td>' + docLink(doc.title, doc.url, doc.token) + '</td>' +
+                '<td>' + fmtNum(doc.dislike_records) + '</td>' +
+                '<td>' + fmtNum(doc.retrieved_records) + '</td>' +
+                '<td>' + fmtRate(doc.dislike_rate) + '</td>' +
+                '</tr>';
+        }).join('') : '<tr><td colspan="4" class="empty">暂无数据</td></tr>';
+    }
+
+    async function loadKbInsights() {
+        var days = state.days;
+        try {
+            var d = await AdminApi.kbInsights(days);
+            if (days !== state.days) return;   // 用户已切换时间范围，丢弃过期结果
+            renderKbInsights(d);
+        } catch (err) {
+            if (err.status === 401) return;
+            ['kbFallbackReasons', 'kbErrorReasons', 'kbNeverReferenced'].forEach(function (id) {
+                var el = $(id);
+                if (el) failBox(el, err);
+            });
+            ['kbModeFeedbackRows', 'kbDislikedDocRows', 'kbDocTopRows', 'kbZeroDocRows'].forEach(function (id) {
+                var el = $(id);
+                if (el) el.innerHTML = '<tr><td colspan="6" class="empty">加载失败：' + esc(err.message) + '</td></tr>';
+            });
+        }
+    }
+
     // ---------- 词云 ----------
     async function loadWordCloud() {
         var days = state.days;
@@ -356,18 +552,24 @@
             '<div class="field"><label>回答</label><div class="pre-block">' + esc(r.answer) + '</div></div>' +
             (r.latency_ms != null ? '<div class="field"><label>耗时</label><div>' + esc(r.latency_ms) + ' ms</div></div>' : '');
 
-        // 添加关联文档展示
-        if (r.metadata && r.metadata.doc_ids && r.metadata.doc_ids.length > 0) {
-            var docHtml = '<div class="field"><label>关联文档</label><div>';
-            r.metadata.doc_ids.forEach(function(docId) {
-                var docUrl = 'https://feishu.cn/docx/' + esc(docId);
-                docHtml += '<div style="margin-bottom:8px"><a href="' + docUrl + '" target="_blank" style="color:#2563eb;text-decoration:none">📄 ' + esc(docId) + '</a></div>';
+        // 添加关联文档展示（metadata.retrieved_docs 由 provider 采集，含 title/url/token/score）
+        var meta = r.metadata || {};
+        var docs = Array.isArray(meta.retrieved_docs) ? meta.retrieved_docs : [];
+        if (docs.length > 0) {
+            var docHtml = '<div class="field"><label>关联文档（' + docs.length + ' 篇）</label><div>';
+            docs.forEach(function (doc) {
+                var title = esc(doc.title || doc.token || '（无标题）');
+                var link = (doc.url && /^https?:\/\//i.test(doc.url))
+                    ? '<a href="' + esc(doc.url) + '" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none">' + title + '</a>'
+                    : title;
+                var score = (typeof doc.score === 'number') ? ' <span class="badge">score ' + doc.score.toFixed(3) + '</span>' : '';
+                docHtml += '<div style="margin-bottom:8px">📄 ' + link + score + '</div>';
             });
             docHtml += '</div></div>';
             html += docHtml;
-        } else if (r.metadata && r.metadata.doc_count && r.metadata.doc_count > 0) {
-            // 如果有 doc_count 但没有 doc_ids，显示文档数量
-            html += '<div class="field"><label>关联文档</label><div>使用了 ' + esc(r.metadata.doc_count) + ' 个文档片段</div></div>';
+        } else if (meta.doc_count && meta.doc_count > 0) {
+            // 历史记录（采集上线前）只有 doc_count，没有 retrieved_docs
+            html += '<div class="field"><label>关联文档</label><div>使用了 ' + esc(meta.doc_count) + ' 篇文档（该记录未采集文档明细）</div></div>';
         }
 
         if (state.tab === 'feedback') {
@@ -409,6 +611,7 @@
 
     function loadAll() {
         loadStats();
+        loadKbInsights();
         loadWordCloud();
         loadDetail();
     }

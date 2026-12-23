@@ -7,6 +7,7 @@
 
 import hashlib
 import json
+import os
 import re
 import time
 import threading
@@ -19,7 +20,11 @@ from ai_assistant.core.simple_mcp_client import SimpleMCPClient
 from ai_assistant.core.hybrid_search import HybridSearchEngine
 from ai_assistant.core.ai_provider import KeywordExtractionResult
 from ai_assistant.utils.log_summary import summarize_text
-from ai_assistant.utils.local_doc_grep import grep_local_docs, split_local_docs_by_mode
+from ai_assistant.utils.local_doc_grep import (
+    DOC_EXTENSIONS,
+    grep_local_docs,
+    split_local_docs_by_mode,
+)
 
 
 # 关键词提取结果短时缓存默认值。config.yaml 被 gitignore，现场旧配置不配
@@ -104,6 +109,7 @@ class FeishuDocManager:
 
     MAX_DEPTH = 10  # 递归深度限制
     MAX_DOCS_IN_PROMPT = 3  # 注入 prompt 时的最大文档数
+    _MAX_DOCS_META = 20  # 写入 metadata["retrieved_docs"] 的文档元数据上限
 
     def __init__(
         self,
@@ -283,7 +289,7 @@ class FeishuDocManager:
                 logger.warning(f"忽略无效的 source 配置: {s}")
         return normalized
 
-    def get_documents_by_query(self, query_text: str) -> str:
+    def get_documents_by_query(self, query_text: str) -> Tuple[str, List[Dict[str, Any]]]:
         """
         根据查询文本获取相关文档内容
 
@@ -297,11 +303,12 @@ class FeishuDocManager:
             query_text: 用户查询文本
 
         Returns:
-            拼接后的文档内容字符串，可直接注入 system prompt
+            Tuple[str, List[Dict[str, Any]]]: (拼接后的文档内容字符串, 文档元数据列表)
+            文档元数据包含 title/url/token/score，仅记录真正注入 prompt 的文档
         """
         if not self.sources and not self._grep_docs_config:
             logger.warning("未配置飞书文档 sources，跳过文档检索")
-            return ""
+            return "", []
 
         # 清理 query：去掉飞书 @ 提及
         cleaned_query = re.sub(r'@_user_\d+\s*', '', query_text)
@@ -319,7 +326,7 @@ class FeishuDocManager:
                 f"问题分类为通用技术问题，跳过文档检索（直接用大模型知识回答）: "
                 f"{summarize_text(cleaned_query, label='query')}"
             )
-            return ""
+            return "", []
 
         keywords = kw_result.keywords
         if keywords:
@@ -356,7 +363,7 @@ class FeishuDocManager:
 
             if not candidates and not grep_docs:
                 logger.info(f"检索无结果: {summarize_text(query_text, label='query')}")
-                return ""
+                return "", []
 
             # 用 AI 过滤标题：判断哪些文档标题与 query 相关
             results = self._filter_docs_by_ai(cleaned_query, candidates) if candidates else []
@@ -389,6 +396,7 @@ class FeishuDocManager:
         result_parts = ["以下是相关的飞书知识库文档内容：\n"]
         total_chars = 0
         included = []
+        docs_meta: List[Dict[str, Any]] = []
         for doc in results:
             content = doc["content"]
             # 单篇文档截断（避免超大文件占满配额）
@@ -408,13 +416,109 @@ class FeishuDocManager:
             result_parts.append("")
             total_chars += len(content)
             included.append(doc['title'])
+            # 只记录真正注入 prompt 的文档（被总量上限跳过的不算"被引用"）
+            meta: Dict[str, Any] = {
+                "title": doc.get("title", ""),
+                "url": doc.get("url", ""),
+                "token": doc.get("token", ""),
+            }
+            if isinstance(doc.get("score"), (int, float)):
+                meta["score"] = round(float(doc["score"]), 4)
+            docs_meta.append(meta)
 
         if not included:
-            return ""
+            return "", []
 
         result = "\n".join(result_parts)
         logger.info(f"文档检索完成: {len(included)} 篇, {len(result)} 字符, 匹配文档: {included}")
-        return result
+
+        # docs_meta 是局部变量并随返回值沿调用链传递，不挂 self（provider/manager 被线程池并发共享）
+        return result, docs_meta[:self._MAX_DOCS_META]
+
+    def get_known_doc_catalog(self) -> List[Dict[str, Any]]:
+        """
+        返回知识库中已知的全部文档清单（供"从未被引用文档"统计做分母）
+
+        数据来源与检索一致：
+        - 在线文档：各 source 缓存目录下的 metadata.json（不触发 MCP 拉取）
+        - 本地直查文档：遍历 grep 目录，token 与 grep_local_docs 返回的 localgrep_<path> 对齐
+        - 本地索引文档：遍历 index 目录，token 与 _load_all_local_docs 的 local_<md5> 对齐
+
+        Returns:
+            文档清单 [{"token", "title", "url"}]，同一 token 只保留一次
+        """
+        catalog: Dict[str, Dict[str, Any]] = {}
+        try:
+            for source in self.sources:
+                cache_path = self._get_cache_path(source["token"])
+                metadata_file = cache_path / "metadata.json"
+                if not metadata_file.exists():
+                    continue
+                try:
+                    with open(metadata_file, "r", encoding="utf-8") as f:
+                        metadata = json.load(f)
+                except (OSError, json.JSONDecodeError) as e:
+                    logger.warning(f"读取文档缓存元数据失败: {metadata_file}, error={e}")
+                    continue
+                for doc_info in metadata.get("documents", []) or []:
+                    token = doc_info.get("token", "")
+                    if not token:
+                        continue
+                    catalog[token] = {
+                        "token": token,
+                        "title": doc_info.get("title", ""),
+                        "url": doc_info.get("url", ""),
+                    }
+        except Exception as e:
+            logger.warning(f"读取在线文档清单失败: {e}")
+
+        # 本地直查目录：token 规则与 grep_local_docs 一致（localgrep_ + 相对路径）
+        try:
+            for cfg in self._grep_docs_config:
+                root_dir = cfg.get("path", "")
+                description = cfg.get("description", "")
+                if not root_dir or not os.path.isdir(root_dir):
+                    continue
+                for root, dirs, files in os.walk(root_dir):
+                    dirs.sort()
+                    for fname in sorted(files):
+                        if not fname.endswith(DOC_EXTENSIONS):
+                            continue
+                        rel_path = os.path.relpath(os.path.join(root, fname), root_dir)
+                        path = f"{description}/{rel_path}"
+                        token = "localgrep_" + path
+                        catalog[token] = {
+                            "token": token,
+                            "title": f"[{description}] {rel_path}",
+                            "url": "",
+                        }
+        except Exception as e:
+            logger.warning(f"读取本地直查文档清单失败: {e}")
+
+        # 本地索引目录：token 规则与 _load_all_local_docs 一致（local_ + fpath md5 前16位）
+        try:
+            for cfg in self._local_docs_config:
+                root_dir = cfg.get("path", "")
+                description = cfg.get("description", "")
+                if not root_dir or not os.path.isdir(root_dir):
+                    continue
+                for root, dirs, files in os.walk(root_dir):
+                    dirs.sort()
+                    for fname in sorted(files):
+                        if not fname.endswith(DOC_EXTENSIONS):
+                            continue
+                        fpath = os.path.join(root, fname)
+                        rel_path = os.path.relpath(fpath, root_dir)
+                        token = "local_" + hashlib.md5(fpath.encode("utf-8")).hexdigest()[:16]
+                        catalog[token] = {
+                            "token": token,
+                            "title": f"[{description}] {rel_path}",
+                            "url": "",
+                        }
+        except Exception as e:
+            logger.warning(f"读取本地索引文档清单失败: {e}")
+
+        return list(catalog.values())
 
     def _ensure_indexed(self):
         """确保文档已建立检索索引（后台同步线程负责加载和更新）"""

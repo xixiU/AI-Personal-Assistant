@@ -4400,6 +4400,14 @@ class AnthropicProvider(AIProvider):
         """
         logger.info(f"RAG 模式降级到代码排查模式，原因: {reason}")
 
+        # 记录本次 RAG 检索到的文档数（与 _send_with_context_standard 的口径一致），
+        # 降级后仍保留在 metadata 里，供"知识库盲区（doc_count=0）"统计使用。
+        doc_count = 0
+        if doc_context:
+            doc_count = doc_context.count("\n## ")
+            if doc_context.startswith("## "):
+                doc_count += 1
+
         try:
             # 注入文档上下文（如果 RAG 检索到了文档，让 AI 可以基于文档回答）
             response_text, metadata = self._send_with_context_agentic(
@@ -4425,6 +4433,7 @@ class AnthropicProvider(AIProvider):
                     "fallback": "failed",
                     "fallback_from": "rag",
                     "reason": reason,
+                    "doc_count": doc_count,
                 }
                 if original_rag_answer:
                     return (original_rag_answer, failure_meta)
@@ -4434,10 +4443,12 @@ class AnthropicProvider(AIProvider):
                 # 代码排查无可用工具：取消降级，返回原 RAG 回答（不能转回标准模式，见 docstring）
                 logger.warning(f"代码排查模式无可用工具，取消降级，返回原 RAG 回答 (reason={reason})")
                 if original_rag_answer:
-                    return (original_rag_answer, {"mode": "rag", "fallback": "no_tools", "reason": reason})
+                    return (original_rag_answer, {
+                        "mode": "rag", "fallback": "no_tools", "reason": reason, "doc_count": doc_count
+                    })
                 return (
                     "抱歉，在知识库中未找到相关信息。",
-                    {"mode": "rag", "fallback": "no_tools", "reason": reason}
+                    {"mode": "rag", "fallback": "no_tools", "reason": reason, "doc_count": doc_count}
                 )
 
             # 在回复前添加说明
@@ -4446,18 +4457,22 @@ class AnthropicProvider(AIProvider):
             if doc_context:
                 prefix = "📋 基于知识库文档的分析结果：\n\n"
 
-            return (prefix + response_text, {**metadata, "fallback_from": "rag", "reason": reason})
+            return (prefix + response_text, {
+                **metadata, "fallback_from": "rag", "reason": reason, "doc_count": doc_count
+            })
 
         except Exception as e:
             logger.error(f"降级到代码排查模式失败: {self._err_brief(e)}", exc_info=True)
             # 降级失败，返回原始 RAG 回答（如果有）
             if original_rag_answer:
                 return (original_rag_answer, {
-                    "mode": "rag", "fallback": "failed", "reason": reason, "error": str(e)
+                    "mode": "rag", "fallback": "failed", "reason": reason, "error": str(e),
+                    "doc_count": doc_count,
                 })
             return (
                 "抱歉，在知识库中未找到相关信息，且代码排查模式启动失败。",
-                {"mode": "rag", "fallback": "failed", "reason": reason, "error": str(e)}
+                {"mode": "rag", "fallback": "failed", "reason": reason, "error": str(e),
+                 "doc_count": doc_count}
             )
 
     def _send_with_context_standard(
