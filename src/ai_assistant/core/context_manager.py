@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Dict, List
+from typing import Dict, List, Optional
 import threading
 from ai_assistant.core.models import Message, Session
 
@@ -36,6 +36,39 @@ class ContextManager:
         with self.lock:
             session = self.get_or_create_session(session_id)
             session.add_message(message)
+
+    def replace_last_message(
+        self,
+        session_id: str,
+        message: Message,
+        expected_last: Optional[Message] = None,
+    ) -> bool:
+        """
+        替换会话中的最后一条消息（线程安全）。
+
+        用于 Web 同 session 重发：上一轮失败未写 assistant 时，上下文末尾会残留一条
+        未回复的 user 消息；若直接追加会形成相邻 user（provider 要求角色交替），
+        由调用方先合并两条 user 内容再调用本方法替换末尾那条。
+
+        Args:
+            session_id: 会话/上下文标识
+            message: 用于替换末尾消息的新消息
+            expected_last: 可选乐观锁；提供时仅当当前末条仍是该消息对象才替换，
+                避免并发下把另一请求刚追加的 assistant 误替换掉
+
+        Returns:
+            True 表示替换成功；会话不存在/为空或末条已不是 expected_last 时返回 False
+            （调用方应回退到 add_message）
+        """
+        with self.lock:
+            session = self.sessions.get(session_id)
+            if session is None or not session.messages:
+                return False
+            if expected_last is not None and session.messages[-1] is not expected_last:
+                return False
+            session.messages[-1] = message
+            session.last_active = datetime.now()
+            return True
 
     def get_context(self, session_id: str) -> List[Message]:
         """获取会话的上下文消息（线程安全）"""

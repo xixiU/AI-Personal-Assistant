@@ -14,6 +14,7 @@ from loguru import logger
 from typing import Any, List, Optional, Tuple
 import os
 from ai_assistant.core.feedback_manager import FeedbackManager
+from ai_assistant.core.models import Message, message_plain_text
 from ai_assistant.utils.log_summary import summarize_obj
 
 # Web 端单次请求允许携带的日志文件数上限（防止一次塞几十个文件把上下文/磁盘打满）
@@ -37,6 +38,45 @@ _SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
 # 但飞书控制台推的是明文），403 会直接出现在飞书开放平台的推送失败统计里，
 # 比只在本地日志写一行更容易被发现。代价是飞书会对该事件重试若干次。
 _AUTH_FAILED_STATUS = 403
+
+
+def _merge_unreplied_user_message(previous: Message, current: Message) -> Message:
+    """
+    合并上下文末尾未回复的 user 消息与本轮新消息（Web 同 session 重发场景）。
+
+    上一轮请求失败未写 assistant 时，上下文末尾会残留一条 user 消息；若直接追加
+    本轮 user 会形成相邻 user（provider 侧判定"角色必须交替"）。合并为一条：
+    - 文本完全相同（同一消息重发）：只保留一份文本；
+    - 文本不同：上一轮未回复文本在前、本轮内容在后，两方都不丢弃；
+    - 非文本内容（图片/日志文件等）取并集，避免附件丢失。
+
+    Args:
+        previous: 上下文末尾的未回复 user 消息
+        current: 本轮新构造的 user 消息
+
+    Returns:
+        合并后的 user 消息（metadata 优先取本轮，便于鉴权用当前发言人身份）
+    """
+    prev_text = message_plain_text(previous)
+    cur_text = message_plain_text(current)
+    same_text = bool(prev_text) and prev_text == cur_text
+
+    merged_content = list(previous.content)
+    if same_text:
+        # 文本块已在 previous 中，只并入本轮的非文本块（如新附件）
+        merged_content.extend(
+            c for c in current.content
+            if not (c.type == "text" and isinstance(c.data, str))
+        )
+    else:
+        merged_content.extend(current.content)
+
+    return Message(
+        role="user",
+        content=merged_content,
+        timestamp=current.timestamp,
+        metadata=current.metadata or previous.metadata,
+    )
 
 
 class WebhookServer:
@@ -1033,8 +1073,25 @@ class WebhookServer:
             timestamp=datetime.now()
         )
 
-        # 添加到上下文
-        self.context_manager.add_message(session_id, user_message)
+        # Web 同 session 重发：上一轮失败未写 assistant 时，上下文末尾会残留一条
+        # 未回复的 user 消息。此时直接追加会形成相邻 user（provider 要求角色交替）。
+        # 若末尾已是 user，则与本轮消息合并为一条替换末尾（相同文本只留一份、
+        # 不同文本都保留、附件取并集），随后读取上下文送 AI。
+        existing_context = self.context_manager.get_context(session_id)
+        if existing_context and existing_context[-1].role == "user":
+            last_msg = existing_context[-1]
+            merged = _merge_unreplied_user_message(last_msg, user_message)
+            if self.context_manager.replace_last_message(
+                session_id, merged, expected_last=last_msg
+            ):
+                user_message = merged
+            else:
+                # 并发下末条已变化（如上一轮刚补写了 assistant），退化为正常追加，
+                # 此时上下文已是 [..., assistant]，追加当前 user 仍保持交替
+                self.context_manager.add_message(session_id, user_message)
+        else:
+            # 正常追加；Session.add_message 内有兜底去重（末条同文本 user 跳过）
+            self.context_manager.add_message(session_id, user_message)
 
         # 获取上下文消息
         context_messages = self.context_manager.get_context(session_id)

@@ -47,6 +47,18 @@ class Message:
         return f"{self.role}[{', '.join(c.summary() for c in self.content)}]"
 
 
+def message_plain_text(message: Message) -> str:
+    """
+    提取消息中所有 text 类型内容块的文本（按顺序拼接）。
+
+    用于相邻重复 user 判定：只比较文本，不碰图片/日志文件 base64 大字段。
+    """
+    return "".join(
+        c.data for c in message.content
+        if c.type == "text" and isinstance(c.data, str)
+    )
+
+
 @dataclass
 class Session:
     """会话上下文"""
@@ -57,7 +69,22 @@ class Session:
     last_active: datetime = field(default_factory=datetime.now)
 
     def add_message(self, message: Message) -> None:
-        """添加消息到会话，自动维护最大消息数限制"""
+        """
+        添加消息到会话，自动维护最大消息数限制
+
+        防御式去重：若末条消息与待添加消息都是 user 且文本完全相同，跳过添加。
+        这是兜底保护，防止上游各路径（飞书忙碌暂存+补跑、Web 重试、历史重建）产生
+        相邻重复 user 消息导致 provider 侧报错"角色必须交替"。
+
+        注意：只去重文本完全相同的 user 消息；文本不同的连续 user 不在本层丢弃，
+        交给 provider 层规范化合并。文本为空（如纯图片）时也不做判定，避免误伤。
+        """
+        if self.messages and message.role == "user" and self.messages[-1].role == "user":
+            last_text = message_plain_text(self.messages[-1])
+            current_text = message_plain_text(message)
+            if last_text and last_text == current_text:
+                return
+
         self.messages.append(message)
         self.last_active = datetime.now()
 

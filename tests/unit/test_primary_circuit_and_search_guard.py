@@ -174,8 +174,11 @@ def test_circuit_secondary_refusal_retried_at_most_once(real_exc):
         mode="rag", doc_context="DOC-A\nDOC-B\nDOC-C", model="primary-model",
         system="SYS DOC-A\nDOC-B\nDOC-C", messages=_msgs())
 
-    # 重试后仍 refusal：原样返回给调用方处理（告警/降级），不再递归
-    assert err is None and resp is second
+    # 重试后仍 refusal：返回 error_result，metadata 区分 primary_error 与 secondary_error
+    assert resp is None and err is not None
+    error_msg, meta = err
+    assert meta["error"] == "refusal"
+    assert "primary_error" in meta and "secondary_error" in meta
     assert sec_create.call_count == 2
     p._truncate_doc_context.assert_called_once()
 

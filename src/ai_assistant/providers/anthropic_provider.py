@@ -7,7 +7,7 @@ Anthropic Claude Provider
 支持 Agentic 模式：Claude 可以主动调用工具（如代码搜索、文件读取）进行多轮排查。
 """
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, cast
 from loguru import logger
 import anthropic
 import json
@@ -299,6 +299,138 @@ def _iter_blocks(msg: Any) -> List[Dict[str, Any]]:
     if not isinstance(content, list):
         return []
     return [b for b in content if isinstance(b, dict)]
+
+
+def _content_to_blocks_for_merge(content: Any) -> Optional[List[Any]]:
+    """把消息 content 转成可拼接的 block 列表；无法安全拼接时返回 None。"""
+    if isinstance(content, str):
+        return [{"type": "text", "text": content}]
+    if isinstance(content, list):
+        return list(content)
+    return None
+
+
+def _plain_text_signature(msg: Dict[str, Any]) -> Optional[Tuple[str, ...]]:
+    """纯文本消息的规范化签名；含图片 / tool_result 等非文本块时返回 None。"""
+    content = msg.get("content")
+    if isinstance(content, str):
+        return (content,)
+    if not isinstance(content, list):
+        return None
+    texts: List[str] = []
+    for block in content:
+        if not isinstance(block, dict) or block.get("type") != "text":
+            return None
+        block_text = block.get("text")
+        if not isinstance(block_text, str):
+            return None
+        texts.append(block_text)
+    return tuple(texts)
+
+
+def normalize_api_messages(api_messages: Any) -> List[Dict[str, Any]]:
+    """
+    统一规范化发往 Anthropic 的 messages，从根上消除相邻同角色（尤其 [user, user]）。
+
+    规则：
+      1. 相邻同角色消息合并 content blocks（字符串 content 按 text block 处理）；
+      2. 相邻且完全相同的纯文本 user 消息只保留一条，避免重复投递同一问题；
+      3. 合并 user 消息时把 tool_result 块稳定前移，满足上游「tool_result 必须在
+         user 消息开头」的约束，且不改变 tool_use_id / tool_result 配对关系；
+      4. 不修改入参；非 list / 非 dict 元素原样保留，交给 audit_api_messages 判断。
+
+    Returns:
+        规范化后的新列表；入参不是 list 时原样返回（由后续自检报告类型问题）。
+    """
+    if not isinstance(api_messages, list):
+        return cast(List[Dict[str, Any]], api_messages)
+
+    normalized: List[Dict[str, Any]] = []
+    merged_count = 0
+    dropped_count = 0
+    for msg in api_messages:
+        if not isinstance(msg, dict):
+            normalized.append(msg)
+            continue
+
+        current = dict(msg)
+        role = current.get("role")
+        if (
+            normalized
+            and isinstance(normalized[-1], dict)
+            and normalized[-1].get("role") == role
+            and role in ("user", "assistant")
+        ):
+            prev = normalized[-1]
+
+            if role == "user":
+                prev_sig = _plain_text_signature(prev)
+                cur_sig = _plain_text_signature(current)
+                if prev_sig is not None and cur_sig is not None and prev_sig == cur_sig:
+                    dropped_count += 1
+                    continue
+
+            prev_blocks = _content_to_blocks_for_merge(prev.get("content"))
+            cur_blocks = _content_to_blocks_for_merge(current.get("content"))
+            if prev_blocks is not None and cur_blocks is not None:
+                merged_blocks = prev_blocks + cur_blocks
+                if role == "user":
+                    merged_blocks = (
+                        [b for b in merged_blocks if isinstance(b, dict) and b.get("type") == "tool_result"]
+                        + [b for b in merged_blocks if not (isinstance(b, dict) and b.get("type") == "tool_result")]
+                    )
+                normalized[-1] = {**prev, "content": merged_blocks}
+                merged_count += 1
+                continue
+
+        normalized.append(current)
+
+    if merged_count or dropped_count:
+        logger.info(
+            f"请求消息规范化: 合并相邻同角色 {merged_count} 处, 丢弃重复 user {dropped_count} 条, "
+            f"消息数 {len(api_messages)}->{len(normalized)}"
+        )
+    return normalized
+
+
+class _SecondaryFallbackBlocked(Exception):
+    """二级回退请求自检发现无法自动修复的问题，跳过二级模型调用。"""
+
+    def __init__(self, reason: str, issues: Optional[List[str]] = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.issues = issues or []
+
+
+class _RefusalError(Exception):
+    """主模型返回 refusal，需要切换到二级模型重试。内部使用，不向外抛出。"""
+
+    def __init__(self, response: Any):
+        self.response = response
+        input_tokens = getattr(getattr(response, "usage", None), "input_tokens", "?")
+        super().__init__(f"refusal(input_tokens={input_tokens})")
+
+
+# 各模式 refusal 最终失败时给用户的提示文案（与三条路径原有文案保持一致）
+_REFUSAL_ERROR_MESSAGES: Dict[str, str] = {
+    "agentic": (
+        "抱歉，当前分析内容过大，请尝试：\n"
+        "1. 提供更具体的问题描述\n"
+        "2. 缩小代码搜索范围（如指定文件路径）\n"
+        "3. 减少日志文件大小或使用更精确的关键词"
+    ),
+    "operations": (
+        "抱歉，当前查询结果过大，请尝试：\n"
+        "1. 更具体的查询条件\n"
+        "2. 减少查询的机器数量\n"
+        "3. 缩小日志查询范围（减少行数或使用更精确的过滤条件）"
+    ),
+    "rag": (
+        "抱歉，检索到的文档内容过多，请尝试：\n"
+        "1. 提供更具体的问题描述\n"
+        "2. 新建对话（而非持续追问）"
+    ),
+}
 
 
 def audit_api_messages(api_messages: Any) -> List[str]:
@@ -877,6 +1009,9 @@ def prepare_secondary_kwargs(
         (二级模型 kwargs, 清理统计 {"image": n, "thinking": n})
     """
     fallback_kwargs, stats = sanitize_for_secondary(api_kwargs)
+    # 二级回退前统一规范化 messages：相邻同角色（如 [user, user]）在这里合并，
+    # 后续 audit 只拦截规范化后仍存在的致命结构问题（如 tool 配对缺失）。
+    fallback_kwargs["messages"] = normalize_api_messages(fallback_kwargs.get("messages"))
     fallback_kwargs["model"] = sec_model
     if fallback_kwargs.get("tools"):
         fallback_kwargs["thinking"] = dict(_SECONDARY_THINKING_DISABLED)
@@ -1211,6 +1346,7 @@ class AnthropicProvider(AIProvider):
             二级模型的 response
 
         Raises:
+            _SecondaryFallbackBlocked: 回退请求自检不通过（不可自动修复）时
             primary_error: 二级模型也失败时
         """
         from ai_assistant.core.trace_context import get_trace_id
@@ -1220,13 +1356,18 @@ class AnthropicProvider(AIProvider):
         # 带 tools 时显式关闭 thinking，避免 DeepSeek 等默认 thinking 的端点要求回传
         # 主模型历史里不存在的 thinking 块（400）
         fallback_kwargs, stats = prepare_secondary_kwargs(api_kwargs, sec_model)
+        # 可自动修复的问题（相邻同角色）已在 prepare_secondary_kwargs 中规范化；
+        # 这里再兜一次，确保直接调用本函数时也不会把 [user, user] 发给二级模型。
+        fallback_kwargs["messages"] = normalize_api_messages(fallback_kwargs.get("messages"))
         issues = audit_api_messages(fallback_kwargs.get("messages"))
         if issues:
             logger.error(
-                f"{mode} 模式回退请求自检不通过，不发送二级模型: request_id={get_trace_id()}, "
-                f"issues={'; '.join(issues)}"
+                f"{mode} 模式回退请求自检不通过（不可自动修复），不发送二级模型: "
+                f"request_id={get_trace_id()}, issues={'; '.join(issues)}"
             )
-            raise primary_error
+            # 不能用 primary_error 抛出：_call_with_retry_core 会把它当二级超时再重试，
+            # 且 _fallback_error_meta 会误读主模型异常的 __cause__。
+            raise _SecondaryFallbackBlocked("skipped(audit)", issues)
         sec_client = self.secondary_client.with_options(timeout=self.secondary_timeout, max_retries=0)
         logger.warning(
             f"{mode} 模式主模型失败，回退二级模型重试 1 次: request_id={get_trace_id()}, "
@@ -1347,8 +1488,18 @@ class AnthropicProvider(AIProvider):
              其他错误在主模型上重试 1 次
           4. _image_retried=True 时（图片被拒后重试），400 不切二级模型，直接抛出
 
-        针对 refusal（输入过大）：如果有文档，截断文档后重试 1 次（见 _retry_on_refusal，
-        熔断期直接走二级模型时同样适用）。
+        针对 refusal（输入过大或触发安全过滤）：
+          - 如果有文档，先截断文档后重试主模型 1 次（见 _retry_on_refusal，
+            熔断期直接走二级模型时同样适用）；
+          - 截断后仍 refusal 或没有文档可截断时，再切换到二级模型重试 1 次；
+          - 二级模型也失败（refusal 或异常）时返回 refusal error_result，metadata 如实
+            区分 primary_error 与 secondary_error。
+
+        不应回退的错误类型：
+          - 本地可判定的请求非法（如坏 messages / tool 配对缺失）由调用方 audit 拦截，
+            二级回退前自检不通过时抛 _SecondaryFallbackBlocked，不发送二级模型；
+          - _image_retried=True 时图片被拒后的 400 不切二级模型（由图片降级层专门处理）；
+          - 子调用（关键词提取 / 安全判定等）走独立路径，不回退到二级模型（见 _call_subcall）。
 
         Args:
             mode: 模式标识（用于日志）
@@ -1362,6 +1513,11 @@ class AnthropicProvider(AIProvider):
             (None, error_tuple) 失败时，error_tuple = (error_message, metadata_dict)，
             metadata 中 model_used 为最后实际调用的模型
         """
+        # 所有主回答调用（标准 RAG / Agentic / Operations）发请求前统一规范化，
+        # 从源头消除相邻同角色消息；不修改调用方传入的 messages 列表。
+        if "messages" in api_kwargs:
+            api_kwargs["messages"] = normalize_api_messages(api_kwargs.get("messages"))
+
         use_secondary = self._has_secondary()
         last_error: Optional[Exception] = None
 
@@ -1378,26 +1534,50 @@ class AnthropicProvider(AIProvider):
                     timeout=self.secondary_timeout, max_retries=0)
                 # 熔断期同样必须清理不兼容块并关闭 thinking（与 _call_secondary_fallback 一致）
                 cb_kwargs, cb_stats = prepare_secondary_kwargs(api_kwargs, sec_model)
-                logger.info(
-                    f"{mode} 模式熔断期直接使用二级模型: model={sec_model}, "
-                    f"sanitized_image={cb_stats['image']}, sanitized_thinking={cb_stats['thinking']}, "
-                    f"thinking_disabled={cb_kwargs.get('thinking') == _SECONDARY_THINKING_DISABLED}"
-                )
-                sec_response = sec_client.messages.create(**cb_kwargs)
+                cb_kwargs["messages"] = normalize_api_messages(cb_kwargs.get("messages"))
+                cb_issues = audit_api_messages(cb_kwargs.get("messages"))
+                if cb_issues:
+                    logger.error(
+                        f"{mode} 模式熔断期二级请求自检不通过（不可自动修复），跳过二级模型: "
+                        f"issues={'; '.join(cb_issues)}"
+                    )
+                else:
+                    logger.info(
+                        f"{mode} 模式熔断期直接使用二级模型: model={sec_model}, "
+                        f"sanitized_image={cb_stats['image']}, sanitized_thinking={cb_stats['thinking']}, "
+                        f"thinking_disabled={cb_kwargs.get('thinking') == _SECONDARY_THINKING_DISABLED}"
+                    )
+                    sec_response = sec_client.messages.create(**cb_kwargs)
             except Exception as e:
                 logger.warning(
                     f"{mode} 模式熔断期二级模型失败，回到常规路径: error={type(e).__name__}")
             if sec_response is not None:
                 retried = self._retry_on_refusal(
                     sec_response, mode, doc_context, _refusal_retried, api_kwargs)
-                return retried if retried is not None else (sec_response, None)
+                if retried is not None:
+                    return retried
+                if getattr(sec_response, "stop_reason", None) == "refusal":
+                    # 熔断期已在二级模型上，二级模型也 refusal 时无法再回退
+                    sec_tokens = getattr(getattr(sec_response, "usage", None), "input_tokens", "?")
+                    logger.error(
+                        f"{mode} 模式熔断期二级模型 refusal，无法再回退: input_tokens={sec_tokens}"
+                    )
+                    error_message, meta = self._refusal_error_result(
+                        mode, _RefusalError(sec_response), sec_response,
+                        secondary_error_override=f"refusal(input_tokens={sec_tokens})",
+                    )
+                    meta["primary_error"] = "skipped(circuit_open)"
+                    return None, (error_message, meta)
+                return sec_response, None
 
         # 主模型失败后直接切到二级模型，重试一律走二级模型。
         # timeout 在二级模型上最多重试 timeout_retries 次，其他错误重试 1 次。
         # 熔断计数每条请求只在放弃主模型时记 1 次，不随重试次数累加。
         secondary_retry_count = 0
         on_secondary = False
+        call_started = time.time()
         while True:
+            attempt_started = time.time()
             try:
                 if on_secondary:
                     # 走二级模型；失败时抛回主模型原错误（见 _call_secondary_fallback）
@@ -1412,16 +1592,78 @@ class AnthropicProvider(AIProvider):
                 if retried is not None:
                     return retried
 
-                # 正常响应或 refusal 无法重试
+                # refusal 且文档截断后仍失败：主模型切换到二级模型重试一次
+                if getattr(response, "stop_reason", None) == "refusal":
+                    if not on_secondary and use_secondary:
+                        return self._handle_refusal_secondary_fallback(
+                            mode, response, api_kwargs
+                        )
+                    # 无二级模型，或已在二级模型上仍 refusal：返回 refusal 错误
+                    if on_secondary:
+                        primary_err: BaseException = (
+                            last_error if last_error is not None else _RefusalError(response)
+                        )
+                        sec_tokens = getattr(getattr(response, "usage", None), "input_tokens", "?")
+                        error_message, meta = self._refusal_error_result(
+                            mode, primary_err, response,
+                            secondary_error_override=f"refusal(input_tokens={sec_tokens})",
+                        )
+                    else:
+                        error_message, meta = self._refusal_error_result(
+                            mode, _RefusalError(response), response,
+                        )
+                    return None, (error_message, meta)
+
+                # 正常响应
                 return response, None
+
+            except _SecondaryFallbackBlocked as blocked:
+                # 二级回退请求被自检拦截：不再把它当二级超时重试，直接按主模型原错误收口；
+                # secondary_error 明确记为 skipped(audit)，绝不读取主模型异常的 __cause__。
+                primary = last_error
+                logger.error(
+                    f"{mode} 模式二级模型回退被自检拦截，不再重试: "
+                    f"reason={blocked.reason}, primary_error={self._err_brief(primary)}, "
+                    f"issues={'; '.join(blocked.issues)}"
+                )
+                if isinstance(primary, anthropic.APITimeoutError):
+                    return None, (
+                        "⏱️ AI 服务响应超时，请稍后重试",
+                        {
+                            "mode": mode.lower(), "error": "timeout",
+                            "error_detail": f"APITimeoutError: {primary}",
+                            **self._fallback_error_meta(
+                                primary, primary, True,
+                                secondary_error_override=blocked.reason,
+                            ),
+                        }
+                    )
+                if isinstance(primary, anthropic.APIConnectionError):
+                    return None, (
+                        "🔌 AI 服务连接失败，请检查网络或稍后重试",
+                        {
+                            "mode": mode.lower(), "error": "connection",
+                            "error_detail": f"APIConnectionError: {primary}",
+                            **self._fallback_error_meta(
+                                primary, primary, True,
+                                secondary_error_override=blocked.reason,
+                            ),
+                        }
+                    )
+                if primary is not None:
+                    raise primary
+                raise blocked
 
             except anthropic.APITimeoutError as e:
                 last_error = e
+                attempt_elapsed_ms = int((time.time() - attempt_started) * 1000)
                 if not on_secondary:
                     # 主模型超时，直接切到二级模型（不在主模型上重试）
                     self._record_primary_failure()
                     if use_secondary:
-                        logger.warning(f"{mode} 模式主模型超时，切换到二级模型")
+                        logger.warning(
+                            f"{mode} 模式主模型超时，切换到二级模型: "
+                            f"timeout={self.timeout}, elapsed_ms={attempt_elapsed_ms}")
                         on_secondary = True
                         secondary_retry_count = 1  # 第 1 次调用算作第 1 次，timeout_retries 配 2 就最多调 2 次
                         continue
@@ -1430,7 +1672,8 @@ class AnthropicProvider(AIProvider):
                         if secondary_retry_count < self.timeout_retries:
                             secondary_retry_count += 1
                             logger.warning(
-                                f"{mode} 模式 API 请求超时，主模型重试 {secondary_retry_count}/{self.timeout_retries}")
+                                f"{mode} 模式 API 请求超时，主模型重试 {secondary_retry_count}/{self.timeout_retries}: "
+                                f"timeout={self.timeout}, elapsed_ms={attempt_elapsed_ms}")
                             time.sleep(2)
                             continue
                 else:
@@ -1438,11 +1681,16 @@ class AnthropicProvider(AIProvider):
                     if secondary_retry_count < self.timeout_retries:
                         secondary_retry_count += 1
                         logger.warning(
-                            f"{mode} 模式二级模型超时，重试 {secondary_retry_count}/{self.timeout_retries}")
+                            f"{mode} 模式二级模型超时，重试 {secondary_retry_count}/{self.timeout_retries}: "
+                            f"timeout={self.secondary_timeout}, elapsed_ms={attempt_elapsed_ms}")
                         continue
 
                 # 超时重试次数用尽
-                logger.error(f"{mode} 模式 API 请求超时（重试后仍失败）")
+                logger.error(
+                    f"{mode} 模式 API 请求超时（重试后仍失败）: "
+                    f"primary_timeout={self.timeout}, secondary_timeout={self.secondary_timeout}, "
+                    f"attempt_elapsed_ms={attempt_elapsed_ms}, "
+                    f"total_elapsed_ms={int((time.time() - call_started) * 1000)}")
                 return None, (
                     "⏱️ AI 服务响应超时，请稍后重试",
                     {
@@ -1558,6 +1806,121 @@ class AnthropicProvider(AIProvider):
             **api_kwargs
         )
 
+    def _refusal_error_result(
+        self,
+        mode: str,
+        primary_error: BaseException,
+        primary_response: Any,
+        secondary_error_override: Optional[str] = None,
+    ) -> Tuple[str, Dict[str, Any]]:
+        """
+        构造 refusal 最终失败的 error_result，如实区分 primary_error 与 secondary_error。
+
+        Args:
+            mode: 模式标识（agentic/operations/rag）
+            primary_error: 主模型 refusal 对应的错误对象（_RefusalError 或其他异常）
+            primary_response: 触发 refusal 的响应对象（提取 input_tokens / api_error）
+            secondary_error_override: 二级模型失败原因（None 表示未尝试二级回退）
+
+        Returns:
+            (error_message, metadata) 二元组
+        """
+        mode_lower = mode.lower()
+        input_tokens = getattr(getattr(primary_response, "usage", None), "input_tokens", "?")
+        api_error_message = ""
+        if getattr(primary_response, "error", None):
+            api_error_message = str(primary_response.error)
+        elif getattr(primary_response, "stop_reason_details", None):
+            api_error_message = str(primary_response.stop_reason_details)
+
+        error_message = _REFUSAL_ERROR_MESSAGES.get(mode_lower, _REFUSAL_ERROR_MESSAGES["rag"])
+        primary_err_label = (
+            str(primary_error) if isinstance(primary_error, _RefusalError)
+            else self._err_brief(primary_error)
+        )
+        meta: Dict[str, Any] = {
+            "mode": mode_lower,
+            "error": "refusal",
+            "error_detail": f"stop_reason=refusal, input_tokens={input_tokens}",
+            "primary_error": primary_err_label,
+            "refusal_input_tokens": input_tokens,
+        }
+        if api_error_message:
+            meta["api_error"] = api_error_message
+        if secondary_error_override is not None:
+            meta["secondary_error"] = secondary_error_override
+        return error_message, meta
+
+    def _handle_refusal_secondary_fallback(
+        self,
+        mode: str,
+        primary_response: Any,
+        api_kwargs: Dict[str, Any],
+    ) -> Tuple[Optional[Any], Optional[Tuple[str, Dict[str, Any]]]]:
+        """
+        主模型 refusal 且文档截断后仍失败：切换到二级模型重试一次。
+
+        二级模型可能返回 refusal（正常响应而非异常），也可能调用失败（异常）。
+        所有失败都返回 error_result，metadata 如实区分 primary_error 与 secondary_error。
+
+        Returns:
+            (sec_response, None): 二级模型成功（非 refusal）
+            (None, (error_message, metadata)): 二级模型也失败
+        """
+        primary_error = _RefusalError(primary_response)
+        primary_tokens = getattr(getattr(primary_response, "usage", None), "input_tokens", "?")
+
+        self._record_primary_failure()
+        logger.warning(
+            f"{mode} 模式主模型 refusal（文档截断后仍失败），切换到二级模型: "
+            f"fallback_from={self.model}, fallback_to={self.secondary_model}, "
+            f"input_tokens={primary_tokens}"
+        )
+
+        try:
+            sec_response = self._call_secondary_fallback(mode, primary_error, api_kwargs)
+        except _SecondaryFallbackBlocked as blocked:
+            logger.error(
+                f"{mode} 模式二级模型回退被自检拦截（主模型 refusal）: "
+                f"reason={blocked.reason}, issues={'; '.join(blocked.issues)}"
+            )
+            error_message, meta = self._refusal_error_result(
+                mode, primary_error, primary_response,
+                secondary_error_override=blocked.reason,
+            )
+            return None, (error_message, meta)
+        except Exception as e:
+            # _call_secondary_fallback 失败时 raise primary_error from sec_error
+            sec_error: BaseException = getattr(e, "__cause__", None) or e
+            logger.error(
+                f"{mode} 模式二级模型回退失败（主模型 refusal）: "
+                f"secondary_error={self._err_brief(sec_error)}"
+            )
+            error_message, meta = self._refusal_error_result(
+                mode, primary_error, primary_response,
+                secondary_error_override=self._err_brief(sec_error),
+            )
+            return None, (error_message, meta)
+
+        # 二级模型也 refusal（正常响应，不是异常）
+        if getattr(sec_response, "stop_reason", None) == "refusal":
+            sec_tokens = getattr(getattr(sec_response, "usage", None), "input_tokens", "?")
+            logger.error(
+                f"{mode} 模式主模型与二级模型均 refusal，放弃: "
+                f"primary_tokens={primary_tokens}, secondary_tokens={sec_tokens}"
+            )
+            error_message, meta = self._refusal_error_result(
+                mode, primary_error, primary_response,
+                secondary_error_override=f"refusal(input_tokens={sec_tokens})",
+            )
+            return None, (error_message, meta)
+
+        logger.info(
+            f"{mode} 模式二级模型回退成功（主模型 refusal）: "
+            f"fallback_from={self.model}, fallback_to={self.secondary_model}"
+        )
+        return sec_response, None
+
     @staticmethod
     def _err_brief(err: Optional[BaseException]) -> str:
         """错误摘要：只含类型/status/上游 request-id，禁止带 str(e)（可能回显用户原文）。"""
@@ -1569,16 +1932,22 @@ class AnthropicProvider(AIProvider):
         )
 
     def _fallback_error_meta(self, last_error: Optional[BaseException],
-                             final_error: BaseException, on_secondary: bool) -> Dict[str, str]:
+                             final_error: BaseException, on_secondary: bool,
+                             secondary_error_override: Optional[str] = None) -> Dict[str, str]:
         """
         失败 metadata：主/二级错误分开记录。
         二级失败时 _call_secondary_fallback 以 `raise primary_error from sec_error` 抛出，
         二级错误在 final_error.__cause__。失败时不写 model_used（没有模型给出回复）。
+        被自检拦截时通过 secondary_error_override 明确写 skipped(audit)，不读取主模型
+        异常的 __cause__（那通常是 httpx.ReadTimeout，会误导排查）。
         """
         meta = {"primary_error": self._err_brief(last_error or final_error)}
         if on_secondary:
-            cause = getattr(final_error, "__cause__", None)
-            meta["secondary_error"] = self._err_brief(cause) if cause else "skipped"
+            if secondary_error_override is not None:
+                meta["secondary_error"] = secondary_error_override
+            else:
+                cause = getattr(final_error, "__cause__", None)
+                meta["secondary_error"] = self._err_brief(cause) if cause else "skipped"
         return meta
 
     def _call_subcall(
@@ -2152,7 +2521,8 @@ class AnthropicProvider(AIProvider):
         round_num: int,
         input_tokens: int,
         query: str,
-        response
+        response: Any = None,
+        api_error_message: str = "",
     ):
         """
         发送 refusal 告警通知
@@ -2162,17 +2532,18 @@ class AnthropicProvider(AIProvider):
             round_num: 轮次
             input_tokens: 输入 token 数量
             query: 查询内容（前 200 字符）
-            response: Anthropic API 响应对象
+            response: Anthropic API 响应对象（可为 None，当 refusal 已在内部处理完时）
+            api_error_message: 已提取的 API 错误信息（response 为 None 时使用）
         """
         try:
             from ai_assistant.utils.ai_alert import report_ai_error
 
             # 提取 API 返回的实际错误信息（如果有）
-            api_error_message = ""
-            if hasattr(response, 'error') and response.error:
-                api_error_message = str(response.error)
-            elif hasattr(response, 'stop_reason_details') and response.stop_reason_details:
-                api_error_message = str(response.stop_reason_details)
+            if not api_error_message:
+                if hasattr(response, 'error') and response.error:
+                    api_error_message = str(response.error)
+                elif hasattr(response, 'stop_reason_details') and response.stop_reason_details:
+                    api_error_message = str(response.stop_reason_details)
 
             # 构建告警消息（只展示事实，不猜测）
             detail_parts = [
@@ -2633,8 +3004,31 @@ class AnthropicProvider(AIProvider):
                     tools=tools_schema,
                 )
 
-                # 如果重试后仍失败（timeout/connection），直接返回
+                # 如果重试后仍失败（timeout/connection/refusal），直接返回
                 if error_result:
+                    error_meta = (
+                        error_result[1]
+                        if len(error_result) > 1 and isinstance(error_result[1], dict)
+                        else {}
+                    )
+                    if error_meta.get("error") == "refusal":
+                        logger.error(
+                            f"Agentic 模式 refusal 重试（含二级回退）后仍失败, round={round_num}, "
+                            f"input_tokens={error_meta.get('refusal_input_tokens', '?')}"
+                        )
+                        self._send_refusal_alert(
+                            mode="agentic",
+                            round_num=round_num,
+                            input_tokens=error_meta.get("refusal_input_tokens", 0),
+                            query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                            response=None,
+                            api_error_message=error_meta.get("api_error", ""),
+                        )
+                        error_message, meta = error_result
+                        meta["error_detail"] = (
+                            f"round={round_num}, {meta.get('error_detail', '')}"
+                        )
+                        return error_message, meta
                     return error_result
 
                 # input_tokens 必须跟着打：兼容网关常把它回成 0 或固定小值
@@ -2644,31 +3038,6 @@ class AnthropicProvider(AIProvider):
                     f"Claude 响应: stop_reason={response.stop_reason}, "
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
-
-                # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
-                if response.stop_reason == "refusal":
-                    logger.error(
-                        f"Agentic 模式 refusal 重试后仍失败, round={round_num}, "
-                        f"input_tokens={response.usage.input_tokens}"
-                    )
-                    self._send_refusal_alert(
-                        mode="agentic",
-                        round_num=round_num,
-                        input_tokens=response.usage.input_tokens,
-                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                        response=response
-                    )
-                    return (
-                        "抱歉，当前分析内容过大，请尝试：\n"
-                        "1. 提供更具体的问题描述\n"
-                        "2. 缩小代码搜索范围（如指定文件路径）\n"
-                        "3. 减少日志文件大小或使用更精确的关键词",
-                        {
-                            "mode": "agentic",
-                            "error": "refusal",
-                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
-                        }
-                    )
 
                 # 收集本轮的 assistant 消息内容（顺带剔除会让下一轮 400 的空 text block）
                 assistant_content, tool_uses, collect_notes = collect_assistant_content(response.content)
@@ -3421,42 +3790,37 @@ class AnthropicProvider(AIProvider):
                     tools=tools_schema,
                 )
 
-                # 如果重试后仍失败（timeout/connection），直接返回
+                # 如果重试后仍失败（timeout/connection/refusal），直接返回
                 if error_result:
+                    error_meta = (
+                        error_result[1]
+                        if len(error_result) > 1 and isinstance(error_result[1], dict)
+                        else {}
+                    )
+                    if error_meta.get("error") == "refusal":
+                        logger.error(
+                            f"Operations 模式 refusal 重试（含二级回退）后仍失败, round={round_num}, "
+                            f"input_tokens={error_meta.get('refusal_input_tokens', '?')}"
+                        )
+                        self._send_refusal_alert(
+                            mode="operations",
+                            round_num=round_num,
+                            input_tokens=error_meta.get("refusal_input_tokens", 0),
+                            query=self._extract_last_user_text(messages)[:200] if messages else "未知",
+                            response=None,
+                            api_error_message=error_meta.get("api_error", ""),
+                        )
+                        error_message, meta = error_result
+                        meta["error_detail"] = (
+                            f"round={round_num}, {meta.get('error_detail', '')}"
+                        )
+                        return error_message, meta
                     return error_result
 
                 logger.info(
                     f"Claude 响应: stop_reason={response.stop_reason}, "
                     f"tokens(input:{response.usage.input_tokens}, output:{response.usage.output_tokens})"
                 )
-
-                # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
-                if response.stop_reason == "refusal":
-                    logger.error(
-                        f"Operations 模式 refusal 重试后仍失败, round={round_num}, "
-                        f"input_tokens={response.usage.input_tokens}"
-                    )
-
-                    # 发送告警通知
-                    self._send_refusal_alert(
-                        mode="operations",
-                        round_num=round_num,
-                        input_tokens=response.usage.input_tokens,
-                        query=self._extract_last_user_text(messages)[:200] if messages else "未知",
-                        response=response
-                    )
-
-                    return (
-                        "抱歉，当前查询结果过大，请尝试：\n"
-                        "1. 更具体的查询条件\n"
-                        "2. 减少查询的机器数量\n"
-                        "3. 缩小日志查询范围（减少行数或使用更精确的过滤条件）",
-                        {
-                            "mode": "operations",
-                            "error": "refusal",
-                            "error_detail": f"round={round_num}, stop_reason=refusal, input_tokens={response.usage.input_tokens}"
-                        }
-                    )
 
                 # 收集本轮的 assistant 消息内容（同时剔除会让下一轮 400 的空 text block）
                 assistant_content, tool_uses, collect_notes = collect_assistant_content(response.content)
@@ -4048,6 +4412,24 @@ class AnthropicProvider(AIProvider):
                 from_rag_fallback=True,
             )
 
+            if metadata.get("error"):
+                # agentic 调用失败（超时 / 连接 / 400 / 异常等）：有原 RAG 回答时不能丢弃，
+                # 直接返回原回答，并把降级失败原因保留在 metadata 里。
+                logger.warning(
+                    f"代码排查模式调用失败，降级未完成: reason={reason}, "
+                    f"error={metadata.get('error')}, detail={metadata.get('error_detail', '-')}"
+                )
+                failure_meta = {
+                    **metadata,
+                    "mode": "rag",
+                    "fallback": "failed",
+                    "fallback_from": "rag",
+                    "reason": reason,
+                }
+                if original_rag_answer:
+                    return (original_rag_answer, failure_meta)
+                return (response_text, failure_meta)
+
             if metadata.get("no_tools"):
                 # 代码排查无可用工具：取消降级，返回原 RAG 回答（不能转回标准模式，见 docstring）
                 logger.warning(f"代码排查模式无可用工具，取消降级，返回原 RAG 回答 (reason={reason})")
@@ -4070,10 +4452,12 @@ class AnthropicProvider(AIProvider):
             logger.error(f"降级到代码排查模式失败: {self._err_brief(e)}", exc_info=True)
             # 降级失败，返回原始 RAG 回答（如果有）
             if original_rag_answer:
-                return (original_rag_answer, {"mode": "rag", "fallback": "failed", "error": str(e)})
+                return (original_rag_answer, {
+                    "mode": "rag", "fallback": "failed", "reason": reason, "error": str(e)
+                })
             return (
                 "抱歉，在知识库中未找到相关信息，且代码排查模式启动失败。",
-                {"mode": "rag", "fallback": "failed", "error": str(e)}
+                {"mode": "rag", "fallback": "failed", "reason": reason, "error": str(e)}
             )
 
     def _send_with_context_standard(
@@ -4124,6 +4508,8 @@ class AnthropicProvider(AIProvider):
                 if content_parts:
                     api_messages.append({"role": msg.role, "content": content_parts})
 
+            api_messages = normalize_api_messages(api_messages)
+
             # 构建 system prompt
             system_parts = [
                 "你是智能助手，帮助用户回答问题。始终用中文回答（含技术术语解释），用户用英文提问也一样。",
@@ -4158,14 +4544,19 @@ class AnthropicProvider(AIProvider):
                 messages=api_messages,
             )
 
-            # 如果重试后仍失败（timeout/connection），直接返回
+            # 如果重试后仍失败（timeout/connection/refusal），先看是否 refusal 可降级
             if error_result:
-                return error_result
+                error_meta = (
+                    error_result[1]
+                    if len(error_result) > 1 and isinstance(error_result[1], dict)
+                    else {}
+                )
+                if error_meta.get("error") != "refusal":
+                    return error_result
 
-            # 处理 refusal 响应（_call_with_retry 已经重试过，这里是重试后仍 refusal）
-            if response.stop_reason == "refusal":
                 logger.error(
-                    f"RAG 模式 refusal 重试后仍失败，input_tokens={response.usage.input_tokens}"
+                    f"RAG 模式 refusal 重试（含二级回退）后仍失败，"
+                    f"input_tokens={error_meta.get('refusal_input_tokens', '?')}"
                 )
 
                 # 尝试降级到代码排查模式
@@ -4183,26 +4574,22 @@ class AnthropicProvider(AIProvider):
                 if "error" not in fallback_result[1]:
                     return fallback_result
 
-                # 降级失败，发送告警并返回原错误信息
-                self._send_refusal_alert(
-                    mode="rag",
-                    round_num=1,  # RAG 模式没有多轮
-                    input_tokens=response.usage.input_tokens,
-                    query=user_message[:200] if messages else "未知",
-                    response=response
-                )
+                # 降级失败，发送告警并返回 refusal error_result
+                # 注意：如果降级路径（agentic/operations）也是 refusal，其内部已发送告警，
+                # 这里不再重复发，避免同一请求发两次告警
+                fallback_meta = fallback_result[1]
+                if fallback_meta.get("error") != "refusal":
+                    self._send_refusal_alert(
+                        mode="rag",
+                        round_num=1,  # RAG 模式没有多轮
+                        input_tokens=error_meta.get("refusal_input_tokens", 0),
+                        query=user_message[:200] if messages else "未知",
+                        response=None,
+                        api_error_message=error_meta.get("api_error", ""),
+                    )
+                return error_result
 
-                return (
-                    "抱歉，检索到的文档内容过多，请尝试：\n"
-                    "1. 提供更具体的问题描述\n"
-                    "2. 新建对话（而非持续追问）",
-                    {
-                        "mode": "rag",
-                        "error": "refusal",
-                        "error_detail": f"stop_reason=refusal, input_tokens={response.usage.input_tokens}"
-                    }
-                )
-
+            # 正常响应（refusal 已在 _call_with_retry 内处理完毕）
             reply = ""
             for block in response.content:
                 if hasattr(block, 'text'):

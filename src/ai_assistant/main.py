@@ -654,6 +654,16 @@ class AIAssistant:
                 # 等待期内收到后续消息，附件已被该消息取走一并处理
                 return
 
+            # 补跑恢复：首次进入忙碌暂存分支时若消费了 pending 附件，已挂在
+            # event_data 上随补跑带回（补跑时 pending 槽位已空）。这里取回并清除
+            # 标记，避免多轮续跑时重复并入同一份附件。
+            _saved_pending_image = event_data.pop("_deferred_pending_image", None)
+            if pending_image is None and _saved_pending_image is not None:
+                pending_image = _saved_pending_image
+            _saved_pending_logs = event_data.pop("_deferred_pending_logs", None)
+            if _saved_pending_logs:
+                pending_logs = list(_saved_pending_logs) + list(pending_logs)
+
             # 等待窗口已过（或未启用等待）仍无文字说明时，给日志文件补一句默认提问，
             # 避免 text 为空导致 AI 无从下手。必须放在延迟判断之后：解析阶段就补会让
             # 上面的 `not text` 恒为假，"先发文件后发问题"直接失效（本次修复的回归）。
@@ -686,16 +696,30 @@ class AIAssistant:
                             content=content_parts,
                             timestamp=datetime.now()
                         )
-                        # 历史入库用 context_key（引用链维度），与主流程一致
-                        self.context_manager.add_message(context_key, user_message)
+                        # 历史入库用 context_key（引用链维度），与主流程一致。
+                        # 带文字的消息会登记为待处理并补跑（见下方 if text 分支），
+                        # 补跑时走主流程统一写入上下文；这里不提前写入，避免：
+                        # 1) 同一消息写两次产生相邻 user；
+                        # 2) 破坏轮次顺序（M1 处理中插入 M2，等 A1 回来变成
+                        #    [M1, M2, A1] 而非 [M1, A1, M2]）。
+                        # 无文字的消息（如纯图片）不补跑，才在此写入上下文。
+                        if not text:
+                            self.context_manager.add_message(context_key, user_message)
 
                     # 带文字的消息是真实提问，记为待处理，等当前请求结束后补跑，
                     # 避免用户的问题被静默丢弃
                     if text:
                         self._deferred_messages[session_id] = event_data
+                        # 本条在进入忙碌分支前已从 pending 槽位 pop 了暂存附件，
+                        # 补跑时槽位为空；把附件挂在同一个 event_data 上带回
+                        # （_deferred_messages 存的就是此 dict 的引用，后续写入生效）。
+                        if pending_image is not None:
+                            event_data["_deferred_pending_image"] = pending_image
+                        if pending_logs:
+                            event_data["_deferred_pending_logs"] = list(pending_logs)
                         logger.info(
-                            f"Session {session_id} 处理中，本条含文字已入上下文并登记为待处理，"
-                            f"当前请求结束后补跑"
+                            f"Session {session_id} 处理中，本条含文字已登记为待处理，"
+                            f"当前请求结束后补跑并写入上下文"
                         )
                     else:
                         logger.info(
@@ -1112,12 +1136,28 @@ class AIAssistant:
                     "chat_id": chain_info.get("chat_id", ""),
                     "source": "feishu"
                 }
-                rebuilt.append(Message(
-                    role="user",
-                    content=[Content(type="text", data=query)],
-                    timestamp=datetime.now(),
-                    metadata=user_metadata,
-                ))
+                # 防回归：上一条也是 user 说明上一轮历史 answer 为空，
+                # 若直接 append 会产生相邻 user（provider 要求角色交替）。
+                # 合并文本到上一条 user 消息，保留两轮问题语义。
+                if rebuilt and rebuilt[-1].role == "user":
+                    prior_text = "".join(
+                        c.data for c in rebuilt[-1].content
+                        if c.type == "text" and isinstance(c.data, str)
+                    ).strip()
+                    merged_text = f"{prior_text}\n{query}" if prior_text else query
+                    rebuilt[-1] = Message(
+                        role="user",
+                        content=[Content(type="text", data=merged_text)],
+                        timestamp=rebuilt[-1].timestamp,
+                        metadata=user_metadata,
+                    )
+                else:
+                    rebuilt.append(Message(
+                        role="user",
+                        content=[Content(type="text", data=query)],
+                        timestamp=datetime.now(),
+                        metadata=user_metadata,
+                    ))
             if answer:
                 # 把该轮落盘的 metadata（含 mode）一并带回：模式继承判定读它来识别
                 # "这条链此前用过 agentic/operations"，比重新扫描历史文本猜测更准
@@ -1131,7 +1171,19 @@ class AIAssistant:
 
         # 末尾追加当前这轮新提问（尚未落盘，链里不含，不会重复）
         if current_user_message is not None:
-            rebuilt.append(current_user_message)
+            # 防回归：历史最后一轮 answer 为空时 rebuilt 末尾是 user，
+            # 直接追加当前 user 会形成相邻 user。合并为一条 user：
+            # 历史未答复的文本在前、当前消息内容（含附件）在后，保留当前 metadata（鉴权用）。
+            if rebuilt and rebuilt[-1].role == "user":
+                merged_content = list(rebuilt[-1].content) + list(current_user_message.content)
+                rebuilt[-1] = Message(
+                    role="user",
+                    content=merged_content,
+                    timestamp=current_user_message.timestamp,
+                    metadata=current_user_message.metadata or rebuilt[-1].metadata,
+                )
+            else:
+                rebuilt.append(current_user_message)
 
         logger.info(
             f"引用链重建: context_key={context_key}, 命中历史 {len(records)} 轮, "
