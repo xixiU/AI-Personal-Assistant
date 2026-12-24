@@ -279,6 +279,213 @@ class FeishuBotAdapter(IMAdapter):
         except Exception as e:
             logger.error(f"发送工单结果私信异常: {e}", exc_info=True)
 
+    def _async_regenerate_answer(
+        self,
+        record_id: str,
+        feedback_text: str,
+        user_id: str,
+        user_name: str,
+        chat_id: str,
+    ):
+        """
+        后台异步重新生成答案（基于用户点踩反馈）
+
+        工作流程：
+        1. 查询原始对话记录（query/answer）
+        2. 构造三轮消息：原问题 → 原回答 → 反馈指令
+        3. 调用 AI provider 重新生成答案
+        4. 新发一条消息到原会话展示新答案
+        5. 失败时新发一条简短失败提示消息
+
+        Args:
+            record_id: 原始记录 ID
+            feedback_text: 用户反馈内容（可为空）
+            user_id: 用户 ID
+            user_name: 用户名
+            chat_id: 会话 ID（从 context.open_chat_id 获取）
+        """
+        from datetime import datetime
+        from ai_assistant.core.models import Message, Content
+        from ai_assistant.core.trace_context import with_new_trace_id
+        from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+
+        # 新建 trace_id，便于日志追踪
+        trace_id = with_new_trace_id()
+        logger.info(
+            f"🔄 开始重新生成答案: record_id={record_id}, chat_id={chat_id}, "
+            f"trace_id={trace_id}, feedback_len={len(feedback_text or '')}"
+        )
+
+        try:
+            # 1. 查询原始记录
+            if not self.chat_history_manager:
+                logger.error("对话历史管理器未初始化")
+                self._send_error_message_to_chat(chat_id, "系统配置错误")
+                return
+
+            history_record = self.chat_history_manager.get_record_by_id(record_id)
+            if not history_record:
+                logger.error(f"❌ 原始记录不存在: record_id={record_id}")
+                self._send_error_message_to_chat(chat_id, "无法找到原始消息")
+                return
+
+            original_query = history_record.get("query", "")
+            original_answer = history_record.get("answer", "")
+
+            if not original_query:
+                logger.error(f"❌ 原始问题为空: record_id={record_id}")
+                self._send_error_message_to_chat(chat_id, "原始问题为空")
+                return
+
+            # 2. 构造重新生成的消息列表（三轮对话）
+            # 默认反馈指令（用户未填写具体原因时）
+            if not feedback_text or not feedback_text.strip():
+                feedback_instruction = "未填写具体原因，请重新审视问题并给出更准确的回答"
+            else:
+                feedback_instruction = f"{feedback_text.strip()}。请针对这个反馈重新作答"
+
+            regen_prompt = f"上面的回答不够准确。用户反馈：{feedback_instruction}"
+
+            messages = [
+                Message(
+                    role="user",
+                    content=[Content(type="text", data=original_query)],
+                    timestamp=datetime.now()
+                ),
+                Message(
+                    role="assistant",
+                    content=[Content(type="text", data=original_answer)],
+                    timestamp=datetime.now()
+                ),
+                Message(
+                    role="user",
+                    content=[Content(type="text", data=regen_prompt)],
+                    timestamp=datetime.now()
+                )
+            ]
+
+            logger.info(
+                f"构造重新生成消息: 原问题长度={len(original_query)}, "
+                f"原回答长度={len(original_answer)}, 反馈长度={len(feedback_text or '')}"
+            )
+
+            # 3. 调用 AI 重新生成
+            if not self.assistant or not hasattr(self.assistant, 'ai_provider'):
+                logger.error("AI Provider 未初始化")
+                self._send_error_message_to_chat(chat_id, "系统配置错误")
+                return
+
+            reply, new_record_id, metadata = self.assistant.ai_provider.call(
+                messages,
+                session_id=chat_id,
+                source="feishu",
+                user_id=user_id,
+                user_name=user_name,
+            )
+
+            # 4. 记录映射关系（用于追溯）
+            elapsed = metadata.get("elapsed_time", 0)
+            logger.info(
+                f"✅ 重新生成完成: original_record_id={record_id}, new_record_id={new_record_id}, "
+                f"mode={metadata.get('mode')}, elapsed={elapsed:.2f}s"
+            )
+
+            # 5. 检查是否生成失败
+            if metadata.get("error"):
+                error_type = metadata.get("error")
+                logger.error(f"❌ 重新生成失败: error={error_type}, reply_preview={reply[:200]}")
+                self._send_error_message_to_chat(chat_id, f"重新生成失败：{error_type}")
+                return
+
+            # 6. 查询新记录的所有反馈（理论上新记录刚创建还没有反馈，但为了代码一致性仍查询）
+            if not self.feedback_manager_ref:
+                feedbacks = []
+            else:
+                feedbacks = self.feedback_manager_ref.get_feedbacks_by_record_id(new_record_id)
+
+            # 7. 构建新答案卡片
+            final_payload = FeishuMessageBuilder.ai_reply_card(
+                reply_text=reply,
+                message_id="placeholder",
+                elapsed_time=metadata.get("elapsed_time"),
+                tool_rounds=metadata.get("tool_rounds"),
+                doc_count=metadata.get("doc_count"),
+                mode=metadata.get("mode"),
+                feedbacks=feedbacks,
+                **self._resolve_ticket_button_args(new_record_id),
+            )
+
+            # 8. 新发一条消息到 chat（不更新原消息）
+            success = self._send_card_to_chat(chat_id, final_payload)
+
+            if success:
+                logger.info(
+                    f"✅ 新消息发送成功: chat_id={chat_id}, "
+                    f"new_record_id={new_record_id}"
+                )
+            else:
+                logger.error(f"❌ 新消息发送失败: chat_id={chat_id}")
+
+        except Exception as e:
+            logger.error(f"❌ 重新生成答案异常: {e}", exc_info=True)
+            self._send_error_message_to_chat(chat_id, f"重新生成失败：{str(e)[:100]}")
+
+    def _send_card_to_chat(self, chat_id: str, card_payload: dict) -> bool:
+        """
+        发送卡片消息到 chat
+
+        Args:
+            chat_id: 会话 ID（从 context.open_chat_id 获取）
+            card_payload: 卡片 payload（由 FeishuMessageBuilder 生成）
+
+        Returns:
+            是否发送成功
+        """
+        try:
+            token = self.get_tenant_access_token()
+            url = f"{self.base_url}/open-apis/im/v1/messages"
+            headers = {
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json"
+            }
+            params = {"receive_id_type": "chat_id"}
+            payload = {
+                "receive_id": chat_id,
+                "msg_type": card_payload["msg_type"],
+                "content": card_payload["content"]
+            }
+
+            logger.debug(f"发送卡片消息到 chat_id={chat_id}")
+            response = requests.post(url, headers=headers, json=payload, params=params, timeout=10)
+            response.raise_for_status()
+
+            result = response.json()
+            if result.get("code") == 0:
+                logger.info(f"卡片消息发送成功: chat_id={chat_id}")
+                return True
+            else:
+                logger.warning(f"卡片消息发送失败: code={result.get('code')}, msg={result.get('msg')}")
+                return False
+        except Exception as e:
+            logger.error(f"发送卡片消息失败: {e}", exc_info=True)
+            return False
+
+    def _send_error_message_to_chat(self, chat_id: str, error_msg: str):
+        """
+        发送错误提示消息到 chat（用于异步任务失败场景）
+
+        Args:
+            chat_id: 会话 ID（从 context.open_chat_id 获取）
+            error_msg: 错误信息
+        """
+        try:
+            # 发送简短的文本消息（不 PATCH 原消息）
+            text = f"❌ {error_msg}"
+            self._send_text_reply(chat_id, None, text)
+            logger.info(f"已发送错误提示消息: chat_id={chat_id}, error={error_msg}")
+        except Exception as e:
+            logger.error(f"发送错误消息失败: {e}", exc_info=True)
+
     def cache_message_record(self, message_id: str, record_id: str):
         """
         缓存飞书消息 ID 到 record_id 的映射
@@ -1924,54 +2131,43 @@ class FeishuBotAdapter(IMAdapter):
                 logger.info(f"✅ Dislike feedback with text saved: {feedback_id}, "
                             f"text_len={len(feedback_text)}")
 
-                # 查询该 record_id 的对话历史和所有反馈，返回更新后的完整卡片
-                from ai_assistant.core.chat_history import ChatHistoryManager
+                # 立即返回简洁提示卡片，避免飞书回调超时（3秒限制）
+                # 后台生成完成后会新发一条消息，不更新当前消息
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                # 使用已有实例，避免重复初始化
-                if not self.chat_history_manager:
-                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
-
-                history_record = self.chat_history_manager.get_record_by_id(record_id)
-
-                if not history_record:
-                    return {"toast": {"type": "error", "content": "无法找到原始消息"}}
-
-                # 获取所有反馈
-                feedbacks = feedback_mgr.get_feedbacks_by_record_id(record_id)
-
-                # 提取元数据
-                metadata = history_record.get("metadata", {})
-                mode = metadata.get("mode")
-                tool_rounds = metadata.get("tool_rounds")
-                doc_count = metadata.get("doc_count")
-                latency_ms = history_record.get("latency_ms", 0)
-                elapsed_time = latency_ms / 1000.0 if latency_ms else None
-
-                # 构建更新后的卡片
-                updated_card = FeishuMessageBuilder.ai_reply_card(
-                    reply_text=history_record.get("answer", ""),
-                    message_id="placeholder",
-                    elapsed_time=elapsed_time,
-                    tool_rounds=tool_rounds,
-                    doc_count=doc_count,
-                    mode=mode,
-                    feedbacks=feedbacks,
-                    **self._resolve_ticket_button_args(record_id),
+                # 构建简洁提示卡片（替换反馈表单）
+                progress_payload = FeishuMessageBuilder.progress_card(
+                    stage_text="已收到您的反馈，正在根据反馈重新生成更准确的答案...",
+                    title="🤖 AI 助手回复",
+                    status="⏳ 重新生成中"
                 )
 
-                 # 转换为卡片交互响应格式
+                # 转换为卡片交互响应格式（1.0 结构，与触发卡片一致）
                 import json
-                card_data = json.loads(updated_card["content"])
-                updated_card = {
+                card_data = json.loads(progress_payload["content"])
+                progress_card = {
                     "card": {
                         "type": "raw",
                         "data": card_data
                     }
                 }
 
-                # 返回更新后的卡片（飞书会用它替换确认卡片）
-                return updated_card
+                # 启动后台线程重新生成答案（新发消息，不更新原消息）
+                import threading
+                thread = threading.Thread(
+                    target=self._async_regenerate_answer,
+                    args=(record_id, feedback_text, user_id, user_name, chat_id)
+                )
+                thread.daemon = True
+                thread.start()
+
+                logger.info(
+                    f"🔄 重新生成任务已启动（异步）: record_id={record_id}, "
+                    f"chat_id={chat_id}"
+                )
+
+                # 返回简洁提示卡片
+                return progress_card
 
             # ===== 分支 4: 首次点赞 / 点踩 =====
             if not feedback_type or not message_id:
