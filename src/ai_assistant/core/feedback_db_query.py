@@ -417,3 +417,35 @@ class FeedbackDBQuery:
         except Exception as e:
             logger.error(f"获取每日点赞/点踩统计失败: {e}", exc_info=True)
             return {"likes": [], "dislikes": []}
+
+    def delete(self, feedback_id: str) -> bool:
+        """
+        删除反馈记录
+
+        Args:
+            feedback_id: 反馈 ID
+
+        Returns:
+            删除成功返回 True，失败或记录不存在返回 False
+        """
+        try:
+            with self.db_manager.get_session() as session:
+                # 查询记录
+                record = session.query(FeedbackDB).filter(
+                    FeedbackDB.feedback_id == feedback_id
+                ).first()
+
+                # 记录不存在
+                if not record:
+                    logger.warning(f"反馈记录不存在: {feedback_id}")
+                    return False
+
+                # 物理删除（事务由 get_session 统一提交）
+                session.delete(record)
+
+                logger.info(f"成功删除反馈记录: {feedback_id}")
+                return True
+
+        except Exception as e:
+            logger.error(f"删除反馈记录失败: {feedback_id}, 错误: {e}", exc_info=True)
+            return False

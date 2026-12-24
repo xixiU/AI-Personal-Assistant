@@ -45,8 +45,8 @@
         #kbInsightsCard table.table td { word-break: break-word; }
         #kbInsightsCard table.table a { color: var(--primary); text-decoration: none; }
         #kbInsightsCard table.table a:hover { text-decoration: underline; }
-        /* 文档引用排行 / 从未被引用 两块并排：右侧宽度为左侧的 2 倍，窄屏堆叠 */
-        .grid-2.kb-docs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+        /* 文档引用排行 / 从未被引用 两块并排：左右各占一半，窄屏堆叠 */
+        .grid-2.kb-docs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
         @media (max-width: 900px) {
             .grid-2.kb-docs-grid { grid-template-columns: 1fr; }
         }
@@ -245,10 +245,20 @@
                             <option value="feishu">飞书</option>
                             <option value="wechat">微信</option>
                         </select>
+                        <select class="select" id="fKind" hidden>
+                            <option value="feedback">消息反馈</option>
+                            <option value="suggestion">用户意见</option>
+                        </select>
                         <select class="select" id="fType" hidden>
                             <option value="">全部反馈</option>
                             <option value="like">点赞</option>
                             <option value="dislike">点踩</option>
+                        </select>
+                        <select class="select" id="fStatus" hidden>
+                            <option value="">全部状态</option>
+                            <option value="pending">待处理</option>
+                            <option value="processed">已处理</option>
+                            <option value="closed">已关闭</option>
                         </select>
                         <input class="input" id="fKeyword" placeholder="问题关键词（仅问答历史）">
                         <button class="btn btn-ghost" id="fSearch" type="button">查询</button>

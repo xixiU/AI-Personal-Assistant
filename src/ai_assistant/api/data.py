@@ -18,9 +18,10 @@ data_bp = Blueprint('data', __name__, url_prefix='/api/data')
 _chat_history_db = None
 _feedback_manager = None
 _user_manager = None
+_user_suggestion_db = None
 
 
-def init_data(chat_history_db, feedback_manager, user_manager):
+def init_data(chat_history_db, feedback_manager, user_manager, user_suggestion_db=None):
     """
     初始化数据查询模块
 
@@ -28,11 +29,13 @@ def init_data(chat_history_db, feedback_manager, user_manager):
         chat_history_db: ChatHistoryDBQuery 实例（数据库查询类）
         feedback_manager: FeedbackDBQuery 实例（数据库查询类）
         user_manager: UserManager 实例
+        user_suggestion_db: UserSuggestionDBQuery 实例（可选，用户建议查询类）
     """
-    global _chat_history_db, _feedback_manager, _user_manager
+    global _chat_history_db, _feedback_manager, _user_manager, _user_suggestion_db
     _chat_history_db = chat_history_db
     _feedback_manager = feedback_manager
     _user_manager = user_manager
+    _user_suggestion_db = user_suggestion_db
     logger.info("数据查询模块初始化完成（服务端会话）")
 
 
@@ -297,6 +300,119 @@ def get_feedback():
 
     except Exception as e:
         logger.error(f"查询反馈数据异常: {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@data_bp.route('/user-suggestions', methods=['GET'])
+@require_auth
+def get_user_suggestions():
+    """
+    查询用户建议数据
+
+    请求参数：
+    - page: 页码（默认 1）
+    - page_size: 每页数量（默认 20，最大 100）
+    - user_id: 用户 ID 过滤（可选，管理员可查所有用户）
+    - source: 来源过滤（可选，manual/scheduled）
+    - status: 状态过滤（可选，pending/processed/closed）
+    - start_time: 开始时间（可选，ISO 8601 格式）
+    - end_time: 结束时间（可选，ISO 8601 格式）
+
+    响应：
+    {
+        "success": true,
+        "message": "Success",
+        "data": {
+            "suggestions": [
+                {
+                    "suggestion_id": "uuid",
+                    "user_id": "user-456",
+                    "user_name": "张三",
+                    "content": "建议内容",
+                    "source": "manual",
+                    "status": "pending",
+                    "created_at": "2024-01-01 12:00:00",
+                    "processed_at": null,
+                    "admin_note": "",
+                    "extra_data": ""
+                }
+            ],
+            "total": 20,
+            "page": 1,
+            "page_size": 20,
+            "stats": {
+                "by_source": {"manual": 12, "scheduled": 8},
+                "by_status": {"pending": 10, "processed": 8, "closed": 2}
+            }
+        }
+    }
+    """
+    try:
+        # 获取查询参数
+        page = request.args.get('page', 1, type=int)
+        page_size = request.args.get('page_size', 20, type=int)
+        user_id = request.args.get('user_id', None, type=str)
+        source = request.args.get('source', None, type=str)
+        status = request.args.get('status', None, type=str)
+        start_time = request.args.get('start_time', None, type=str)
+        end_time = request.args.get('end_time', None, type=str)
+
+        # 参数验证
+        if page < 1:
+            return jsonify(error_response("页码必须大于 0", "INVALID_PARAMETER")), 400
+        if page_size < 1 or page_size > 100:
+            return jsonify(error_response("每页数量必须在 1-100 之间", "INVALID_PARAMETER")), 400
+        if source and source not in ['manual', 'scheduled']:
+            return jsonify(error_response("来源参数无效", "INVALID_PARAMETER")), 400
+        if status and status not in ['pending', 'processed', 'closed']:
+            return jsonify(error_response("状态参数无效", "INVALID_PARAMETER")), 400
+
+        # 权限检查：普通用户只能查自己的数据
+        current_user = request.current_user
+        if current_user.get('role') != 'admin':
+            if user_id and user_id != current_user.get('user_id'):
+                return jsonify(error_response("无权查询其他用户的数据", "PERMISSION_DENIED")), 403
+            user_id = current_user.get('user_id')
+
+        # 查询用户建议数据
+        if not _user_suggestion_db:
+            return jsonify(error_response("用户建议服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        offset = (page - 1) * page_size
+        suggestions = _user_suggestion_db.query(
+            user_id=user_id,
+            source=source,
+            status=status,
+            start_time=start_time,
+            end_time=end_time,
+            limit=page_size,
+            offset=offset
+        )
+        total = _user_suggestion_db.count(
+            user_id=user_id,
+            source=source,
+            status=status,
+            start_time=start_time,
+            end_time=end_time
+        )
+        stats = _user_suggestion_db.get_stats(
+            user_id=user_id,
+            start_time=start_time,
+            end_time=end_time
+        )
+
+        logger.info(f"查询用户建议数据: page={page}, user_id={user_id}, source={source}, status={status}, total={total}")
+
+        return jsonify(success_response({
+            "suggestions": suggestions,
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+            "stats": stats
+        })), 200
+
+    except Exception as e:
+        logger.error(f"查询用户建议数据异常: {e}", exc_info=True)
         return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
 
 
