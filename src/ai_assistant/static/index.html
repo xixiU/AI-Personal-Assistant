@@ -1244,7 +1244,15 @@
                             try {
                                 const evt = JSON.parse(currentData);
                                 if (currentEvent === 'progress') {
-                                    updateTyping(`🔍 正在排查…（第 ${evt.step} 步：调用 ${evt.tool}）`);
+                                    let progressText;
+                                    if (evt.stage === 'retrieval') {
+                                        progressText = `📚 ${evt.tool}`;
+                                    } else if (evt.stage === 'tool') {
+                                        progressText = `🔍 正在排查…（第 ${evt.step} 步：调用 ${evt.tool}）`;
+                                    } else {
+                                        progressText = `⏳ 处理中…（${evt.tool || evt.stage}）`;
+                                    }
+                                    updateTyping(progressText);
                                 } else if (currentEvent === 'done') {
                                     finished = true;
                                     hideTyping();

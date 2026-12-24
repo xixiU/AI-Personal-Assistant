@@ -133,7 +133,7 @@ def test_regen_constructs_three_turn_messages():
         "content": json.dumps({"elements": [{"tag": "markdown", "content": "Docker 是一个开源的容器化平台..."}]}, ensure_ascii=False)
     }
     with patch.object(adapter, 'get_tenant_access_token', return_value="token_test"), \
-         patch.object(adapter, '_send_card_to_chat', return_value=True) as mock_send, \
+         patch.object(adapter, '_send_card_to_chat', return_value=(True, "om_progress")) as mock_send, \
          patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.ai_reply_card", return_value=fake_card_payload) as mock_ai_reply_card:
 
         # 执行异步重新生成
@@ -200,7 +200,14 @@ def test_ai_reply_card_renders_quoted_query():
 
 
 def test_regen_success_sends_new_message_to_chat():
-    """生成成功时新发一条消息到 chat（不更新原消息）"""
+    """
+    AI 重新生成成功：先发进度卡片，实时更新进度，完成后 PATCH 为最终答案
+
+    验证点：
+    1. 发送初始进度卡片（_send_card_to_chat）
+    2. PATCH 更新为最终答案（FeishuMessageBuilder.patch）
+    3. 最终答案包含新回答内容
+    """
     adapter = _make_adapter()
 
     # Mock 依赖
@@ -230,10 +237,16 @@ def test_regen_success_sends_new_message_to_chat():
         "msg_type": "interactive",
         "content": json.dumps({"elements": [{"tag": "markdown", "content": "新的准确回答内容"}]}, ensure_ascii=False)
     }
+    patch_calls = []
+
+    def fake_patch(base_url, token, message_id, payload, timeout=10):
+        patch_calls.append(payload)
+        return True
+
     with patch.object(adapter, 'get_tenant_access_token', return_value="token_test"), \
-         patch.object(adapter, '_send_card_to_chat', return_value=True) as mock_send, \
+         patch.object(adapter, '_send_card_to_chat', return_value=(True, "om_progress")) as mock_send, \
          patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.ai_reply_card", return_value=fake_card_payload), \
-         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.patch") as mock_patch:
+         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.patch", side_effect=fake_patch) as mock_patch:
 
         # 执行异步重新生成
         adapter._async_regenerate_answer(
@@ -244,22 +257,23 @@ def test_regen_success_sends_new_message_to_chat():
             chat_id="oc_chat456",
         )
 
-        # 验证：调用了新发消息方法到正确的 chat
+        # 验证：发送了初始进度卡片
         assert mock_send.called
         send_args = mock_send.call_args
         assert send_args[0][0] == "oc_chat456"  # chat_id
 
-        # 验证：没有调用 PATCH（不更新原消息）
-        assert not mock_patch.called
+        # 验证：调用了 PATCH（更新进度 + 最终答案）
+        assert mock_patch.called
+        assert len(patch_calls) >= 1  # 至少有最终答案的 PATCH
 
-        # 验证：新消息卡片包含新回答内容
-        card_payload = send_args[0][1]
-        payload_str = json.dumps(card_payload, ensure_ascii=False)
-        assert "新的准确回答内容" in payload_str
+        # 验证：最后一次 PATCH 包含新回答内容
+        final_patch = patch_calls[-1]
+        final_str = json.dumps(final_patch, ensure_ascii=False)
+        assert "新的准确回答内容" in final_str
 
 
 def test_regen_failure_sends_error_message():
-    """AI 生成失败时新发一条简短错误提示消息（不更新原消息）"""
+    """AI 生成失败：PATCH 进度卡片为失败提示（有进度卡片时不发错误消息）"""
     adapter = _make_adapter()
 
     # Mock 依赖
@@ -281,10 +295,17 @@ def test_regen_failure_sends_error_message():
     mock_assistant.ai_provider = mock_ai_provider
     adapter.assistant = mock_assistant
 
+    patch_calls = []
+
+    def fake_patch(base_url, token, message_id, payload, timeout=10):
+        patch_calls.append(payload)
+        return True
+
     # Mock 飞书 API
     with patch.object(adapter, 'get_tenant_access_token', return_value="token_test"), \
+         patch.object(adapter, '_send_card_to_chat', return_value=(True, "om_progress")), \
          patch.object(adapter, '_send_error_message_to_chat') as mock_error, \
-         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.patch") as mock_patch:
+         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.patch", side_effect=fake_patch) as mock_patch:
 
         # 执行异步重新生成
         adapter._async_regenerate_answer(
@@ -295,17 +316,17 @@ def test_regen_failure_sends_error_message():
             chat_id="oc_chat456",
         )
 
-        # 验证：调用了发送错误消息方法
-        assert mock_error.called
-        error_args = mock_error.call_args
-        assert error_args[0][0] == "oc_chat456"  # chat_id
+        # 验证：调用了 PATCH 更新进度卡片为失败提示
+        assert mock_patch.called
+        assert len(patch_calls) >= 1
 
-        # 验证：没有调用 PATCH（不更新原消息）
-        assert not mock_patch.called
+        # 验证：最后一次 PATCH 包含失败提示
+        final_patch = patch_calls[-1]
+        final_str = json.dumps(final_patch, ensure_ascii=False)
+        assert "失败" in final_str or "timeout" in final_str.lower()
 
-        # 验证：错误消息包含超时原因
-        error_msg = error_args[0][1]
-        assert "error" in error_msg.lower() or "失败" in error_msg or "timeout" in error_msg
+        # 验证：有进度卡片时不额外发错误消息
+        assert not mock_error.called
 
 
 def test_regen_with_empty_feedback_uses_default_instruction():
@@ -340,7 +361,7 @@ def test_regen_with_empty_feedback_uses_default_instruction():
         "content": json.dumps({"elements": [{"tag": "markdown", "content": "新的回答内容"}]}, ensure_ascii=False)
     }
     with patch.object(adapter, 'get_tenant_access_token', return_value="token_test"), \
-         patch.object(adapter, '_send_card_to_chat', return_value=True), \
+         patch.object(adapter, '_send_card_to_chat', return_value=(True, "om_progress")), \
          patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.ai_reply_card", return_value=fake_card_payload):
 
         # 执行异步重新生成（feedback_text 为空）

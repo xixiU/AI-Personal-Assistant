@@ -1049,6 +1049,8 @@ class AIProvider(ABC):
         last_user_text = self._extract_last_user_text(messages)
         if not last_user_text:
             return "", []
+        from ai_assistant.core.progress_context import report_progress
+        report_progress("retrieval", "正在检索相关文档…")
         try:
             result = self.doc_manager.get_documents_by_query(last_user_text)
         except DocIndexingInProgressError:
@@ -1059,8 +1061,14 @@ class AIProvider(ABC):
         # 兼容旧返回（纯字符串）与单测 mock：统一成 (doc_context, docs_meta)
         if isinstance(result, tuple) and len(result) == 2:
             doc_context, docs_meta = result
-            return doc_context or "", list(docs_meta or [])
-        return result or "", []
+            docs_meta = list(docs_meta or [])
+        else:
+            doc_context, docs_meta = result or "", []
+        if docs_meta:
+            report_progress("retrieval", f"已检索到 {len(docs_meta)} 篇相关文档")
+        else:
+            report_progress("retrieval", "文档检索完成，未命中相关文档")
+        return doc_context or "", docs_meta
 
     @staticmethod
     def _extract_last_user_text(messages: List[Message]) -> str:

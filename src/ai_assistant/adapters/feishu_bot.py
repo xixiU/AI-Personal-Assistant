@@ -291,11 +291,13 @@ class FeishuBotAdapter(IMAdapter):
         后台异步重新生成答案（基于用户点踩反馈）
 
         工作流程：
-        1. 查询原始对话记录（query/answer）
-        2. 构造三轮消息：原问题 → 原回答 → 反馈指令
-        3. 调用 AI provider 重新生成答案
-        4. 新发一条消息到原会话展示新答案
-        5. 失败时新发一条简短失败提示消息
+        1. 新发一条进度卡片，展示"正在重新生成..."
+        2. 查询原始对话记录（query/answer）
+        3. 构造三轮消息：原问题 → 原回答 → 反馈指令
+        4. 设置进度回调，实时更新进度卡片
+        5. 调用 AI provider 重新生成答案
+        6. PATCH 进度卡片为最终答案
+        7. 失败时 PATCH 进度卡片为失败提示
 
         Args:
             record_id: 原始记录 ID
@@ -306,15 +308,24 @@ class FeishuBotAdapter(IMAdapter):
         """
         from datetime import datetime
         from ai_assistant.core.models import Message, Content
-        from ai_assistant.core.trace_context import with_new_trace_id
+        from ai_assistant.core.trace_context import with_new_trace_id, set_trace_id
         from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+        from ai_assistant.core.progress_context import set_progress_callback, reset_progress_callback
 
         # 新建 trace_id，便于日志追踪
         trace_id = with_new_trace_id()
+        set_trace_id(trace_id)
         logger.info(
             f"🔄 开始重新生成答案: record_id={record_id}, chat_id={chat_id}, "
             f"trace_id={trace_id}, feedback_len={len(feedback_text or '')}"
         )
+
+        # 进度卡片 message_id（用于后续 PATCH 更新）
+        progress_message_id = None
+        progress_token = None
+        # 异常兜底时可能尚未赋值（如查询历史记录阶段就失败），提前初始化
+        original_query = ""
+        regen_title = "🔄 根据您的反馈重新生成的答案"
 
         try:
             # 1. 查询原始记录
@@ -369,10 +380,48 @@ class FeishuBotAdapter(IMAdapter):
                 f"原回答长度={len(original_answer)}, 反馈长度={len(feedback_text or '')}"
             )
 
-            # 3. 调用 AI 重新生成
+            # 3. 新发进度卡片，展示"正在重新生成..."
+            # 标题与最终卡片一致，避免进度卡片 → 最终答案时标题跳变
+            progress_payload = FeishuMessageBuilder.progress_card(
+                stage_text="🔄 已收到您的反馈，正在重新生成更准确的答案...",
+                title=regen_title,
+                status="⏳ 重新生成中",
+                quoted_query=original_query,
+            )
+            send_result = self._send_card_to_chat(chat_id, progress_payload)
+            if isinstance(send_result, tuple):
+                success, progress_message_id = send_result
+            else:
+                success, progress_message_id = bool(send_result), None
+
+            if not success or not progress_message_id:
+                logger.warning("进度卡片发送失败，降级为静默生成")
+                # 降级：不展示进度，直接生成后发送结果
+                progress_message_id = None
+            else:
+                logger.info(f"✅ 进度卡片已发送: message_id={progress_message_id}")
+
+            # 4. 设置进度回调（复用与正常回答一致的进度展示格式）
+            if progress_message_id and self.assistant:
+                try:
+                    progress_callback = self._make_regen_progress_callback(
+                        progress_message_id, original_query, regen_title
+                    )
+                    progress_token = set_progress_callback(progress_callback)
+                    logger.info("✅ 进度回调已设置")
+                except Exception as e:
+                    logger.warning(f"设置进度回调失败（不影响生成）: {e}")
+
+            # 5. 调用 AI 重新生成
             if not self.assistant or not hasattr(self.assistant, 'ai_provider'):
                 logger.error("AI Provider 未初始化")
-                self._send_error_message_to_chat(chat_id, "系统配置错误")
+                if progress_message_id:
+                    self._patch_progress_card(
+                        progress_message_id, "系统配置错误", status="⚠️ 生成失败",
+                        title=regen_title, quoted_query=original_query,
+                    )
+                else:
+                    self._send_error_message_to_chat(chat_id, "系统配置错误")
                 return
 
             reply, new_record_id, metadata = self.assistant.ai_provider.call(
@@ -383,32 +432,41 @@ class FeishuBotAdapter(IMAdapter):
                 user_name=user_name,
             )
 
-            # 4. 记录映射关系（用于追溯）
+            # 6. 记录映射关系（用于追溯）
             elapsed = metadata.get("elapsed_time", 0)
             logger.info(
                 f"✅ 重新生成完成: original_record_id={record_id}, new_record_id={new_record_id}, "
                 f"mode={metadata.get('mode')}, elapsed={elapsed:.2f}s"
             )
 
-            # 5. 检查是否生成失败
+            # 7. 检查是否生成失败
             if metadata.get("error"):
                 error_type = metadata.get("error")
                 logger.error(f"❌ 重新生成失败: error={error_type}, reply_preview={reply[:200]}")
-                self._send_error_message_to_chat(chat_id, f"重新生成失败：{error_type}")
+                if progress_message_id:
+                    self._patch_progress_card(
+                        progress_message_id,
+                        f"重新生成失败：{error_type}",
+                        status="⚠️ 生成失败",
+                        title=regen_title,
+                        quoted_query=original_query,
+                    )
+                else:
+                    self._send_error_message_to_chat(chat_id, f"重新生成失败：{error_type}")
                 return
 
-            # 6. 查询新记录的所有反馈（理论上新记录刚创建还没有反馈，但为了代码一致性仍查询）
+            # 8. 查询新记录的所有反馈（理论上新记录刚创建还没有反馈，但为了代码一致性仍查询）
             if not self.feedback_manager_ref:
                 feedbacks = []
             else:
                 feedbacks = self.feedback_manager_ref.get_feedbacks_by_record_id(new_record_id)
 
-            # 7. 构建新答案卡片（带"根据反馈重新生成"标识，与原始回答区分）
+            # 9. 构建最终答案卡片（带"根据反馈重新生成"标识，与原始回答区分）
             # quoted_query 让卡片先展示【原始问题】再展示【重新生成的答案】，
             # 原始回答卡片保持不动（不 PATCH 原消息），用户可自行对比两份答案
             final_payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text=reply,
-                title="🔄 根据您的反馈重新生成的答案",
+                title=regen_title,
                 message_id="placeholder",
                 elapsed_time=metadata.get("elapsed_time"),
                 tool_rounds=metadata.get("tool_rounds"),
@@ -419,36 +477,66 @@ class FeishuBotAdapter(IMAdapter):
                 **self._resolve_ticket_button_args(new_record_id),
             )
 
-            # 8. 新发一条消息到 chat（不更新原消息，原始回复卡片保持不变）
-            send_result = self._send_card_to_chat(chat_id, final_payload)
-            # 兼容返回 bool 或 (bool, message_id) 两种形态
-            if isinstance(send_result, tuple):
-                success, new_message_id = send_result
+            # 10. PATCH 进度卡片为最终答案（如果有进度卡片）
+            if progress_message_id:
+                success = self._patch_card(progress_message_id, final_payload)
+                if success:
+                    # 缓存 message_id → record_id 映射
+                    if new_record_id:
+                        self.cache_message_record(progress_message_id, new_record_id)
+                        try:
+                            if self.chat_history_manager:
+                                self.chat_history_manager.update_message_id(
+                                    new_record_id, progress_message_id
+                                )
+                        except Exception as e:
+                            logger.warning(f"更新新记录 message_id 失败（不影响发送）: {e}")
+                    logger.info(
+                        f"✅ 进度卡片已更新为最终答案: message_id={progress_message_id}, "
+                        f"new_record_id={new_record_id}"
+                    )
+                else:
+                    logger.error(f"❌ PATCH 进度卡片失败，降级为新发消息")
+                    # 降级：新发消息
+                    send_result = self._send_card_to_chat(chat_id, final_payload)
+                    if isinstance(send_result, tuple):
+                        success, new_message_id = send_result
+                    else:
+                        success, new_message_id = bool(send_result), None
+                    if success and new_message_id and new_record_id:
+                        self.cache_message_record(new_message_id, new_record_id)
             else:
-                success, new_message_id = bool(send_result), None
-
-            if success:
-                # 缓存新消息 message_id → 新记录 record_id 映射，
-                # 使新消息卡片上的点赞/点踩按钮可反查到记录
-                if new_message_id and new_record_id:
+                # 没有进度卡片（发送失败），新发消息
+                send_result = self._send_card_to_chat(chat_id, final_payload)
+                if isinstance(send_result, tuple):
+                    success, new_message_id = send_result
+                else:
+                    success, new_message_id = bool(send_result), None
+                if success and new_message_id and new_record_id:
                     self.cache_message_record(new_message_id, new_record_id)
-                    try:
-                        if self.chat_history_manager:
-                            self.chat_history_manager.update_message_id(
-                                new_record_id, new_message_id
-                            )
-                    except Exception as e:
-                        logger.warning(f"更新新记录 message_id 失败（不影响发送）: {e}")
-                logger.info(
-                    f"✅ 新消息发送成功: chat_id={chat_id}, "
-                    f"new_record_id={new_record_id}, new_message_id={new_message_id}"
-                )
-            else:
-                logger.error(f"❌ 新消息发送失败: chat_id={chat_id}")
+                    logger.info(
+                        f"✅ 新消息发送成功: chat_id={chat_id}, "
+                        f"new_record_id={new_record_id}, new_message_id={new_message_id}"
+                    )
+                else:
+                    logger.error(f"❌ 新消息发送失败: chat_id={chat_id}")
 
         except Exception as e:
             logger.error(f"❌ 重新生成答案异常: {e}", exc_info=True)
-            self._send_error_message_to_chat(chat_id, f"重新生成失败：{str(e)[:100]}")
+            if progress_message_id:
+                self._patch_progress_card(
+                    progress_message_id,
+                    f"重新生成失败：{str(e)[:100]}",
+                    status="⚠️ 生成失败",
+                    title=regen_title,
+                    quoted_query=original_query,
+                )
+            else:
+                self._send_error_message_to_chat(chat_id, f"重新生成失败：{str(e)[:100]}")
+        finally:
+            # 重置进度回调（防止线程复用时串到下一个请求）
+            if progress_token is not None:
+                reset_progress_callback(progress_token)
 
     def _send_card_to_chat(self, chat_id: str, card_payload: dict) -> tuple:
         """
@@ -490,6 +578,101 @@ class FeishuBotAdapter(IMAdapter):
         except Exception as e:
             logger.error(f"发送卡片消息失败: {e}", exc_info=True)
             return False, None
+
+    def _make_regen_progress_callback(
+        self,
+        progress_message_id: str,
+        quoted_query: str,
+        title: str,
+    ):
+        """
+        构造重新生成答案的进度回调（节流：同一阶段不重复刷新，两次刷新间隔 >= 2 秒）
+
+        沿用与正常回答相同的进度文案格式（见 main.py._make_feishu_progress_callback），
+        每次更新都通过 quoted_query 保留【原始问题】区块，避免进度卡片丢失上下文。
+        """
+        import time as _time
+        import threading
+        min_interval = 2.0
+        state = {"last_ts": 0.0, "last_detail": None, "step": 0}
+        # 文档检索在前置线程池上报进度，与主线程工具循环不同线程，加锁保护 state
+        lock = threading.Lock()
+
+        def _callback(stage: str, detail: str) -> None:
+            with lock:
+                state["step"] += 1
+                now = _time.time()
+                if detail == state["last_detail"] or now - state["last_ts"] < min_interval:
+                    return
+                state["last_ts"] = now
+                state["last_detail"] = detail
+                step = state["step"]
+            if stage == "tool":
+                text = f"🔍 正在排查…（第 {step} 步：调用 {detail}）"
+            elif stage == "retrieval":
+                text = f"📚 {detail}"
+            else:
+                text = f"⏳ 处理中…（{detail or stage}）"
+            self._patch_progress_card(
+                progress_message_id,
+                text,
+                status="⏳ 重新生成中",
+                title=title,
+                quoted_query=quoted_query,
+            )
+
+        return _callback
+
+    def _patch_card(self, message_id: str, card_payload: dict, timeout: int = 3) -> bool:
+        """
+        更新已发送消息卡片（PATCH 接口）
+
+        Args:
+            message_id: 要更新的卡片消息 ID（_send_card_to_chat 返回）
+            card_payload: 卡片 payload（由 FeishuMessageBuilder 生成）
+            timeout: 请求超时（秒），短超时避免拖慢主流程
+
+        Returns:
+            是否更新成功
+        """
+        try:
+            from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+            token = self.get_tenant_access_token()
+            return FeishuMessageBuilder.patch(
+                self.base_url, token, message_id, card_payload, timeout=timeout
+            )
+        except Exception as e:
+            logger.warning(f"更新卡片失败（不影响主流程）: message_id={message_id}, {e}")
+            return False
+
+    def _patch_progress_card(
+        self,
+        message_id: str,
+        stage_text: str,
+        status: str = "⏳ 处理中",
+        title: str = "🤖 AI 助手回复",
+        quoted_query: Optional[str] = None,
+        timeout: int = 3,
+    ) -> bool:
+        """
+        更新进度卡片（PATCH 接口）
+
+        Args:
+            message_id: 进度卡片消息 ID
+            stage_text: 当前阶段描述
+            status: 底部状态文本
+            title: 卡片标题
+            quoted_query: 可选，原始问题内容（展示【原始问题】区块）
+            timeout: 请求超时（秒）
+
+        Returns:
+            是否更新成功
+        """
+        from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+        payload = FeishuMessageBuilder.progress_card(
+            stage_text, title=title, status=status, quoted_query=quoted_query
+        )
+        return self._patch_card(message_id, payload, timeout=timeout)
 
     def _send_error_message_to_chat(self, chat_id: str, error_msg: str):
         """

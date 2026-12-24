@@ -450,16 +450,28 @@ class FeishuMessageBuilder:
             return False
 
     @classmethod
-    def progress_card(cls, stage_text: str, title: str = "🤖 AI 助手回复", status: str = "⏳ 处理中") -> dict:
+    def progress_card(
+        cls,
+        stage_text: str,
+        title: str = "🤖 AI 助手回复",
+        status: str = "⏳ 处理中",
+        quoted_query: Optional[str] = None,
+    ) -> dict:
         """
         构建“处理中”进度卡片（经 build_card，自带 update_multi，可被后续 PATCH 替换为最终回复）
 
         Args:
             stage_text: 当前阶段描述（只放工具名等非敏感信息，不放用户输入/工具参数）
             title: 卡片标题（与最终回复卡片一致，替换时标题不跳变）
+            status: 底部状态文本，默认“处理中”，失败时传“处理失败”避免仍显示处理中
+            quoted_query: 可选，原始问题内容；提供时在阶段描述前展示【原始问题】区块，
+                与 ai_reply_card 的 quoted_query 展示保持一致（用于点踩后重新生成）
         """
         builder = cls(title=title, template="wathet")
+        if quoted_query:
+            quoted = cls._convert_markdown_for_feishu(quoted_query.strip())
+            builder.add_markdown(f"**【原始问题】**\n{quoted}")
+            builder.add_hr()
         builder.add_markdown(stage_text)
-        # status 默认“处理中”，失败时由调用方传“处理失败”，避免错误提示下方还显示处理中
         builder.add_note(f"{status} | 更新时间: {datetime.now().strftime('%H:%M:%S')}")
         return builder.build_card()
