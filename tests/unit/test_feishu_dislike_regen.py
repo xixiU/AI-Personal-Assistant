@@ -134,7 +134,7 @@ def test_regen_constructs_three_turn_messages():
     }
     with patch.object(adapter, 'get_tenant_access_token', return_value="token_test"), \
          patch.object(adapter, '_send_card_to_chat', return_value=True) as mock_send, \
-         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.ai_reply_card", return_value=fake_card_payload):
+         patch("ai_assistant.utils.feishu_message.FeishuMessageBuilder.ai_reply_card", return_value=fake_card_payload) as mock_ai_reply_card:
 
         # 执行异步重新生成
         adapter._async_regenerate_answer(
@@ -166,6 +166,37 @@ def test_regen_constructs_three_turn_messages():
         assert mock_send.called
         send_args = mock_send.call_args
         assert send_args[0][0] == "oc_chat456"  # chat_id
+
+        # 验证：构建卡片时带上了原始问题引用（quoted_query），
+        # 让新消息明确是针对哪个问题重新生成的
+        card_kwargs = mock_ai_reply_card.call_args.kwargs
+        assert card_kwargs.get("quoted_query") == "什么是 Docker？"
+        assert card_kwargs.get("title") == "🔄 根据您的反馈重新生成的答案"
+
+
+def test_ai_reply_card_renders_quoted_query():
+    """ai_reply_card 带 quoted_query 时，卡片依次包含【原始问题】、分隔线、【重新生成的答案】"""
+    from ai_assistant.utils.feishu_message import FeishuMessageBuilder
+
+    payload = FeishuMessageBuilder.ai_reply_card(
+        reply_text="这是新答案",
+        message_id="placeholder",
+        quoted_query="这是原始问题",
+    )
+    card = json.loads(payload["content"])
+    elements = card["elements"]
+    texts = [json.dumps(e, ensure_ascii=False) for e in elements]
+
+    # 原始问题在答案之前
+    idx_query = next(i for i, t in enumerate(texts) if "【原始问题】" in t and "这是原始问题" in t)
+    idx_answer = next(i for i, t in enumerate(texts) if "这是新答案" in t)
+    assert idx_query < idx_answer
+    # 两者之间有分隔线
+    assert any(e.get("tag") == "hr" for e in elements[idx_query + 1:idx_answer])
+
+    # 不带 quoted_query 时不出现原始问题区块（保持原卡片行为不变）
+    plain = FeishuMessageBuilder.ai_reply_card(reply_text="普通回答", message_id="placeholder")
+    assert "【原始问题】" not in json.dumps(json.loads(plain["content"]), ensure_ascii=False)
 
 
 def test_regen_success_sends_new_message_to_chat():

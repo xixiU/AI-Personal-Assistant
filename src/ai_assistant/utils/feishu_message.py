@@ -255,6 +255,7 @@ class FeishuMessageBuilder:
         mode: Optional[str] = None,
         feedbacks: Optional[List[Dict[str, Any]]] = None,
         ticket_button_config: Optional[Dict[str, Any]] = None,
+        quoted_query: Optional[str] = None,
     ) -> dict:
         """
         快捷方法：构建标准 AI 回复卡片
@@ -271,6 +272,8 @@ class FeishuMessageBuilder:
             mode: 处理模式（"agentic" / "rag" / "standard"）
             feedbacks: 已有的反馈记录列表（每项包含 feedback_type、feedback_text、timestamp）
             ticket_button_config: 工单按钮配置（enabled, text, url），用于添加跳转URL按钮
+            quoted_query: 可选，原始问题内容；提供时在答案前展示"【原始问题】"区块
+                （用于点踩后重新生成的答案，让用户知道针对哪个问题重新生成）
 
         Returns:
             可直接用于飞书 API 的 payload dict
@@ -279,6 +282,14 @@ class FeishuMessageBuilder:
         converted_text = cls._convert_markdown_for_feishu(reply_text)
 
         builder = cls(title=title, template=template)
+
+        # 原始问题引用区块：放在重新生成的答案之前，便于用户对比
+        if quoted_query:
+            quoted = cls._convert_markdown_for_feishu(quoted_query.strip())
+            builder.add_markdown(f"**【原始问题】**\n{quoted}")
+            builder.add_hr()
+            builder.add_markdown("**【重新生成的答案】**")
+
         builder.add_markdown(converted_text)
 
         # 如果有用户反馈，添加反馈展示区域

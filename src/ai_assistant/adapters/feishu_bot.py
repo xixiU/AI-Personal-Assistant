@@ -403,25 +403,45 @@ class FeishuBotAdapter(IMAdapter):
             else:
                 feedbacks = self.feedback_manager_ref.get_feedbacks_by_record_id(new_record_id)
 
-            # 7. 构建新答案卡片
+            # 7. 构建新答案卡片（带"根据反馈重新生成"标识，与原始回答区分）
+            # quoted_query 让卡片先展示【原始问题】再展示【重新生成的答案】，
+            # 原始回答卡片保持不动（不 PATCH 原消息），用户可自行对比两份答案
             final_payload = FeishuMessageBuilder.ai_reply_card(
                 reply_text=reply,
+                title="🔄 根据您的反馈重新生成的答案",
                 message_id="placeholder",
                 elapsed_time=metadata.get("elapsed_time"),
                 tool_rounds=metadata.get("tool_rounds"),
                 doc_count=metadata.get("doc_count"),
                 mode=metadata.get("mode"),
                 feedbacks=feedbacks,
+                quoted_query=original_query,
                 **self._resolve_ticket_button_args(new_record_id),
             )
 
-            # 8. 新发一条消息到 chat（不更新原消息）
-            success = self._send_card_to_chat(chat_id, final_payload)
+            # 8. 新发一条消息到 chat（不更新原消息，原始回复卡片保持不变）
+            send_result = self._send_card_to_chat(chat_id, final_payload)
+            # 兼容返回 bool 或 (bool, message_id) 两种形态
+            if isinstance(send_result, tuple):
+                success, new_message_id = send_result
+            else:
+                success, new_message_id = bool(send_result), None
 
             if success:
+                # 缓存新消息 message_id → 新记录 record_id 映射，
+                # 使新消息卡片上的点赞/点踩按钮可反查到记录
+                if new_message_id and new_record_id:
+                    self.cache_message_record(new_message_id, new_record_id)
+                    try:
+                        if self.chat_history_manager:
+                            self.chat_history_manager.update_message_id(
+                                new_record_id, new_message_id
+                            )
+                    except Exception as e:
+                        logger.warning(f"更新新记录 message_id 失败（不影响发送）: {e}")
                 logger.info(
                     f"✅ 新消息发送成功: chat_id={chat_id}, "
-                    f"new_record_id={new_record_id}"
+                    f"new_record_id={new_record_id}, new_message_id={new_message_id}"
                 )
             else:
                 logger.error(f"❌ 新消息发送失败: chat_id={chat_id}")
@@ -430,7 +450,7 @@ class FeishuBotAdapter(IMAdapter):
             logger.error(f"❌ 重新生成答案异常: {e}", exc_info=True)
             self._send_error_message_to_chat(chat_id, f"重新生成失败：{str(e)[:100]}")
 
-    def _send_card_to_chat(self, chat_id: str, card_payload: dict) -> bool:
+    def _send_card_to_chat(self, chat_id: str, card_payload: dict) -> tuple:
         """
         发送卡片消息到 chat
 
@@ -439,7 +459,7 @@ class FeishuBotAdapter(IMAdapter):
             card_payload: 卡片 payload（由 FeishuMessageBuilder 生成）
 
         Returns:
-            是否发送成功
+            (是否发送成功, 新消息 message_id 或 None) 二元组
         """
         try:
             token = self.get_tenant_access_token()
@@ -461,14 +481,15 @@ class FeishuBotAdapter(IMAdapter):
 
             result = response.json()
             if result.get("code") == 0:
-                logger.info(f"卡片消息发送成功: chat_id={chat_id}")
-                return True
+                message_id = (result.get("data") or {}).get("message_id")
+                logger.info(f"卡片消息发送成功: chat_id={chat_id}, message_id={message_id}")
+                return True, message_id
             else:
                 logger.warning(f"卡片消息发送失败: code={result.get('code')}, msg={result.get('msg')}")
-                return False
+                return False, None
         except Exception as e:
             logger.error(f"发送卡片消息失败: {e}", exc_info=True)
-            return False
+            return False, None
 
     def _send_error_message_to_chat(self, chat_id: str, error_msg: str):
         """
@@ -1675,6 +1696,16 @@ class FeishuBotAdapter(IMAdapter):
                 self.latest_message = None
                 return False  # 不触发 AI 处理
 
+            # 检查是否是 /反馈 命令（优先处理，不触发 AI）
+            if text_stripped.startswith("/反馈") or text_stripped.startswith("／反馈"):
+                logger.info(f"📝 检测到 /反馈 命令: {text_stripped[:20]}...")
+                # 处理命令
+                self._handle_feedback_command(text_stripped, sender_id, chat_id, message.get("message_id"))
+                # 清理事件和消息，不触发 AI
+                self.latest_event = None
+                self.latest_message = None
+                return False  # 不触发 AI 处理
+
             # 图片/文件消息通常没有文字说明，给一句默认提问，避免 text 为空
             if image_keys and not text.strip():
                 text = "请分析这张截图中的问题。"
@@ -1944,6 +1975,41 @@ class FeishuBotAdapter(IMAdapter):
             message_id = context.get("open_message_id", "")
             user_id = event.get("operator", {}).get("open_id", "")
             chat_id = context.get("open_chat_id", "")
+
+            # ===== 分支 -1: 反馈卡片提交（submit_suggestion） =====
+            # 独立于反馈/点踩流程：不依赖 feedback_type、record_id 与 FeedbackManager，
+            # 需在构建 FeedbackManager 之前处理，避免无关依赖影响该分支。
+            if action_value.get("action") == "submit_suggestion":
+                form_value = action.get("form_value", {}) or {}
+                suggestion_text = (form_value.get("suggestion", "") or "").strip()
+                # 来源：卡片按钮 value 携带（定时邀请为 scheduled，手动引导为 manual），
+                # 缺省按 scheduled 处理（该卡片主要用于定时反馈收集）
+                source = action_value.get("source") or "scheduled"
+
+                if not suggestion_text:
+                    logger.warning("⚠️ submit_suggestion 建议内容为空")
+                    return {"toast": {"type": "warning", "content": "请填写反馈内容后再提交"}}
+
+                if not user_id:
+                    logger.warning("⚠️ submit_suggestion 缺少 operator.open_id")
+                    return {"toast": {"type": "error", "content": "暂无法提交反馈，请稍后再试"}}
+
+                # 后台线程异步保存，立即返回 toast（避免飞书回调 3 秒超时）
+                # 注意：本函数后续分支存在局部 `import threading`，若不在本分支内也导入，
+                # threading 会在整个函数作用域被视作局部变量，此处会触发 UnboundLocalError
+                import threading
+                thread = threading.Thread(
+                    target=self._async_save_suggestion,
+                    args=(suggestion_text, user_id, source),
+                )
+                thread.daemon = True
+                thread.start()
+
+                logger.info(
+                    f"📝 用户建议提交已受理（异步）: user={user_id}, "
+                    f"source={source}, content_len={len(suggestion_text)}"
+                )
+                return {"toast": {"type": "success", "content": "✅ 感谢您的反馈，我们已收到！"}}
 
             # 通过飞书通讯录 API 获取反馈人昵称（无权限/失败时返回空串，不影响反馈保存）
             user_name = self.get_user_name(user_id)
@@ -2289,17 +2355,272 @@ class FeishuBotAdapter(IMAdapter):
                 return updated_card
 
             # ===== 分支 3: 点踩 =====
+            # 点踩后原始回复卡片保持不变（不返回 card，避免飞书用回调卡片替换原卡片），
+            # 仅记录反馈并在后台重新生成答案，新答案作为新消息发送到会话中。
             elif feedback_type == "dislike":
-                # 首次点踩：返回表单卡片，引导用户填写文字反馈
-                # record_id 塞进表单按钮 value，提交时带回来
-                logger.info(f"📝 Returning dislike feedback form for record_id={record_id}")
-                return self._build_dislike_feedback_form(record_id)
+                feedback_id = feedback_mgr.save_feedback(
+                    record_id=record_id,
+                    session_id=chat_id,
+                    source="feishu",
+                    feedback_type="dislike",
+                    feedback_text="",  # 点踩时直接重新生成，不收集文字反馈
+                    user_name=user_name,
+                    user_id=user_id,
+                )
+                logger.info(f"✅ Dislike feedback saved: {feedback_id}")
+
+                # 后台线程重新生成答案（新发消息，不更新原卡片）
+                import threading
+                thread = threading.Thread(
+                    target=self._async_regenerate_answer,
+                    args=(record_id, "", user_id, user_name, chat_id),
+                )
+                thread.daemon = True
+                thread.start()
+
+                logger.info(
+                    f"🔄 重新生成任务已启动（异步）: record_id={record_id}, "
+                    f"chat_id={chat_id}"
+                )
+
+                # 只返回 toast：不携带 card，原始回复卡片内容保持不变
+                return {
+                    "toast": {
+                        "type": "info",
+                        "content": "✅ 已收到反馈，正在重新生成答案..."
+                    }
+                }
 
             return {}
 
         except Exception as e:
             logger.error(f"Error processing card action: {e}", exc_info=True)
             return {}
+
+    def _handle_feedback_command(
+        self,
+        text: str,
+        user_id: str,
+        chat_id: str,
+        message_id: Optional[str] = None,
+    ):
+        """
+        处理 /反馈 命令（用户主动提交意见/建议）
+
+        命令格式：
+            - /反馈 建议内容：保存建议并立即回复确认
+            - /反馈：回复提示 + 引导卡片（填写建议内容后提交）
+
+        注意：保存在独立后台线程中执行，立即回复确认，避免超过飞书回调 3 秒超时。
+
+        Args:
+            text: 消息文本（含 /反馈 前缀）
+            user_id: 用户 open_id
+            chat_id: 会话 ID
+            message_id: 触发消息 ID（用于回复）
+        """
+        try:
+            # 提取 /反馈 之后的内容（支持全角斜杠）
+            content = text
+            for prefix in ("/反馈", "／反馈"):
+                if content.startswith(prefix):
+                    content = content[len(prefix):]
+                    break
+            content = content.strip()
+
+            # 未填写内容：回复使用说明并发送填写卡片，不保存空建议
+            if not content:
+                logger.info(f"📝 /反馈 命令未携带内容，返回填写卡片: user={user_id}")
+                self._send_text_reply(
+                    chat_id,
+                    message_id,
+                    "📝 请直接在命令后填写您的意见或建议，例如：\n/反馈 建议增加更多文档检索范围",
+                )
+                # 发送引导卡片（input + 提交按钮），供用户填写后提交
+                survey_card = self._build_feedback_survey_card(source="manual")
+                self._send_card_to_chat(chat_id, survey_card)
+                return
+
+            # 立即回复确认（不等待数据库写入）
+            self._send_text_reply(
+                chat_id,
+                message_id,
+                "✅ 已收到您的反馈，感谢您的建议！我们会认真查看并持续改进。",
+            )
+
+            # 后台线程异步保存，避免阻塞 webhook 响应（飞书 3 秒超时限制）
+            thread = threading.Thread(
+                target=self._async_save_suggestion,
+                args=(content, user_id, "manual"),
+            )
+            thread.daemon = True
+            thread.start()
+
+            logger.info(
+                f"📝 /反馈 命令已受理（异步保存）: user={user_id}, "
+                f"content_len={len(content)}"
+            )
+
+        except Exception as e:
+            logger.error(f"❌ 处理 /反馈 命令失败: {e}", exc_info=True)
+            # 兜底回复，不让用户无感知
+            try:
+                self._send_text_reply(
+                    chat_id,
+                    message_id,
+                    "❌ 反馈提交失败，请稍后重试",
+                )
+            except Exception:
+                logger.error(f"发送 /反馈 失败提示异常: {e}")
+
+    def _async_save_suggestion(
+        self,
+        content: str,
+        user_id: str,
+        source: str = "manual",
+        user_name: Optional[str] = None,
+    ):
+        """
+        后台异步保存用户建议到 UserSuggestionDB
+
+        参考 _async_regenerate_answer 的异步模式：在独立线程中执行耗时操作，
+        避免阻塞飞书卡片/消息回调（3 秒超时限制）。
+
+        Args:
+            content: 建议内容
+            user_id: 用户 open_id
+            source: 来源，"manual"（用户主动提交）或 "scheduled"（定期邀请收集）
+            user_name: 用户昵称（可选，未提供时再调用通讯录接口获取）
+        """
+        try:
+            import uuid
+            from ai_assistant.models.user_suggestion_db import (
+                UserSuggestionDB,
+                SuggestionSource,
+                SuggestionStatus,
+            )
+
+            if not content or not content.strip():
+                logger.warning("⚠️ 建议内容为空，跳过保存")
+                return
+
+            if not user_id:
+                logger.warning("⚠️ 用户 ID 为空，跳过建议保存")
+                return
+
+            db_manager = getattr(self.assistant, "db_manager", None) if self.assistant else None
+            if not db_manager:
+                logger.error("❌ 数据库管理器未初始化，无法保存用户建议")
+                return
+
+            # 获取用户昵称（失败不影响保存）
+            if not user_name:
+                try:
+                    user_name = self.get_user_name(user_id) or ""
+                except Exception as e:
+                    logger.warning(f"获取用户昵称失败（不影响建议保存）: {e}")
+
+            # 来源映射到枚举
+            source_enum = (
+                SuggestionSource.SCHEDULED
+                if source == "scheduled"
+                else SuggestionSource.MANUAL
+            )
+
+            suggestion_id = str(uuid.uuid4())
+            db_record = UserSuggestionDB(
+                suggestion_id=suggestion_id,
+                user_id=user_id,
+                user_name=user_name,
+                content=content.strip(),
+                source=source_enum,
+                status=SuggestionStatus.PENDING,
+                created_at=datetime.now(),
+            )
+
+            with db_manager.get_session() as session:
+                session.add(db_record)
+                session.commit()
+
+            logger.info(
+                f"✅ 用户建议已保存: suggestion_id={suggestion_id}, "
+                f"source={source_enum.value}, content_len={len(content)}"
+            )
+
+        except Exception as e:
+            logger.error(f"❌ 异步保存用户建议失败: {e}", exc_info=True)
+
+    def _build_feedback_survey_card(self, source: str = "scheduled") -> dict:
+        """
+        构建用户反馈收集卡片（markdown 说明 + input 输入框 + 提交按钮）
+
+        卡片结构（1.0 格式）：
+        - markdown 说明文字
+        - form 表单：input 输入框（name=suggestion）+ 提交按钮
+        - 提交按钮 action=submit_suggestion，value 携带 source
+
+        Args:
+            source: 建议来源，"manual" 或 "scheduled"
+
+        Returns:
+            卡片消息 payload（{"msg_type": "interactive", "content": "..."}），
+            可直接交给 _send_card_to_chat 发送
+        """
+        card = {
+            "config": {
+                "wide_screen_mode": True,
+                "update_multi": True,
+            },
+            "header": {
+                "template": "blue",
+                "title": {
+                    "tag": "plain_text",
+                    "content": "📝 用户反馈与建议",
+                },
+            },
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": "感谢您使用 AI 助手！\n\n"
+                               "您对功能、回答质量或使用体验有任何意见或建议，欢迎告诉我们。\n"
+                               "您的反馈将帮助我们把助手做得更好。",
+                },
+                {
+                    "tag": "form",
+                    "name": "suggestion_form",
+                    "elements": [
+                        {
+                            "tag": "input",
+                            "name": "suggestion",
+                            "required": True,
+                            "placeholder": {
+                                "tag": "plain_text",
+                                "content": "请输入您的意见或建议（如功能需求、回答问题、使用体验等）",
+                            },
+                            "max_length": 1000,
+                        },
+                        {
+                            "tag": "button",
+                            "text": {
+                                "tag": "plain_text",
+                                "content": "✅ 提交反馈",
+                            },
+                            "type": "primary",
+                            "action_type": "form_submit",
+                            "name": "submit_suggestion",
+                            "value": {
+                                "action": "submit_suggestion",
+                                "source": source,
+                            },
+                        },
+                    ],
+                },
+            ],
+        }
+        return {
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        }
 
     def _build_dislike_feedback_form(self, record_id: str) -> dict:
         """
