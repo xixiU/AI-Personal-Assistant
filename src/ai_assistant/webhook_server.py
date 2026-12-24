@@ -433,6 +433,7 @@ class WebhookServer:
         user_manager,
         chat_history_manager,
         doc_manager=None,
+        feedback_survey_scheduler=None,
     ):
         """
         设置 API 组件（用于认证、数据查询和用户个人接口）
@@ -441,6 +442,7 @@ class WebhookServer:
             user_manager: UserManager 实例
             chat_history_manager: ChatHistoryManager 实例（JSONL 管理器）
             doc_manager: FeishuDocManager 实例（可选，用于知识库引用洞察的全量文档清单）
+            feedback_survey_scheduler: FeedbackSurveyScheduler 实例（可选，反馈邀请工具）
         """
         from ai_assistant.api.auth import init_auth
         from ai_assistant.api.admin import init_admin
@@ -449,6 +451,7 @@ class WebhookServer:
         from ai_assistant.core.chat_history_db import ChatHistoryDBQuery
         from ai_assistant.core.feedback_db_query import FeedbackDBQuery
         from ai_assistant.core.kb_insights import KBInsightsQuery
+        from ai_assistant.core.user_suggestion_db_query import UserSuggestionDBQuery
 
         self.user_manager = user_manager
 
@@ -457,14 +460,15 @@ class WebhookServer:
         chat_history_db_query = ChatHistoryDBQuery(db_manager)
         feedback_db_query = FeedbackDBQuery(db_manager)
         kb_insights_query = KBInsightsQuery(db_manager)
+        user_suggestion_db_query = UserSuggestionDBQuery(db_manager)
 
         # 初始化各个 API 模块
         init_auth(user_manager)
-        init_admin(user_manager, kb_insights_query, doc_manager)
-        init_data(chat_history_db_query, feedback_db_query, user_manager)
+        init_admin(user_manager, kb_insights_query, doc_manager, feedback_survey_scheduler)
+        init_data(chat_history_db_query, feedback_db_query, user_manager, user_suggestion_db_query)
         init_user(chat_history_db_query, feedback_db_query, user_manager)
 
-        logger.info("API 组件已注入（UserManager, ChatHistoryDBQuery, FeedbackDBQuery, KBInsightsQuery）")
+        logger.info("API 组件已注入（UserManager, ChatHistoryDBQuery, FeedbackDBQuery, KBInsightsQuery, UserSuggestionDBQuery）")
 
     def set_feishu_adapter(self, adapter):
         """
@@ -1322,7 +1326,7 @@ class WebhookServer:
 
                     def _callback(stage: str, detail: str) -> None:
                         step_counter["n"] += 1
-                        progress_queue.put({"type": "progress", "step": step_counter["n"], "tool": detail})
+                        progress_queue.put({"type": "progress", "step": step_counter["n"], "tool": detail, "stage": stage})
 
                     progress_token = set_progress_callback(_callback)
 

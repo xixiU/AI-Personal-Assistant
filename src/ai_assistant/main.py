@@ -385,10 +385,23 @@ class AIAssistant:
         )
         self.log_file_manager.start_cleanup_scheduler()
 
+        # 反馈邀请工具（管理员在用户管理页手动筛选并邀请）
+        from ai_assistant.core.feedback_survey import FeedbackSurveyScheduler
+        self.feedback_survey_scheduler = FeedbackSurveyScheduler(
+            config=self.config,
+            db_manager=self.db_manager,
+        )
+
         # 初始化适配器
         self.adapters = []
         self.webhook_server = None
         self._init_adapters()
+
+        # 注入飞书适配器（邀请接口通过该工具发送反馈邀请卡片）
+        for _adapter in self.adapters:
+            if type(_adapter).__name__ == "FeishuBotAdapter":
+                self.feedback_survey_scheduler.set_feishu_adapter(_adapter)
+                break
 
         self.running = False
 
@@ -475,6 +488,7 @@ class AIAssistant:
                     self.user_manager,
                     self.chat_history,
                     self.doc_manager,
+                    getattr(self, "feedback_survey_scheduler", None),
                 )
                 logger.info("账号体系已注入 webhook 服务器")
             else:
@@ -2344,18 +2358,26 @@ class AIAssistant:
         不存在并发调用，state 无需加锁。detail 只含工具名，不含工具参数。
         """
         import time as _time
+        import threading
         min_interval = 2.0
         state = {"last_ts": 0.0, "last_detail": None, "step": 0}
+        # 文档检索在前置线程池（precall）上报进度，与主线程的工具循环不在同一线程，
+        # 加锁保护 state，避免并发读写
+        lock = threading.Lock()
 
         def _callback(stage: str, detail: str) -> None:
-            state["step"] += 1
-            now = _time.time()
-            if detail == state["last_detail"] or now - state["last_ts"] < min_interval:
-                return
-            state["last_ts"] = now
-            state["last_detail"] = detail
+            with lock:
+                state["step"] += 1
+                now = _time.time()
+                if detail == state["last_detail"] or now - state["last_ts"] < min_interval:
+                    return
+                state["last_ts"] = now
+                state["last_detail"] = detail
+                step = state["step"]
             if stage == "tool":
-                text = f"🔍 正在排查…（第 {state['step']} 步：调用 {detail}）"
+                text = f"🔍 正在排查…（第 {step} 步：调用 {detail}）"
+            elif stage == "retrieval":
+                text = f"📚 {detail}"
             else:
                 text = f"⏳ 处理中…（{detail or stage}）"
             self._patch_feishu_progress(adapter, progress_message_id, text)

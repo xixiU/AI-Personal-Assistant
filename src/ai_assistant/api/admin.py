@@ -16,9 +16,11 @@ admin_bp = Blueprint('admin', __name__, url_prefix='/api/admin')
 _user_manager = None
 _kb_insights = None
 _doc_manager = None
+_feedback_survey_tool = None
 
 
-def init_admin(user_manager, kb_insights=None, doc_manager=None):
+def init_admin(user_manager, kb_insights=None, doc_manager=None,
+               feedback_survey_scheduler=None):
     """
     初始化管理员模块
 
@@ -26,11 +28,13 @@ def init_admin(user_manager, kb_insights=None, doc_manager=None):
         user_manager: UserManager 实例
         kb_insights: KBInsightsQuery 实例（知识库引用洞察统计）
         doc_manager: FeishuDocManager 实例（全量文档清单，用于"从未被引用"统计）
+        feedback_survey_scheduler: FeedbackSurveyScheduler 实例（反馈邀请工具）
     """
-    global _user_manager, _kb_insights, _doc_manager
+    global _user_manager, _kb_insights, _doc_manager, _feedback_survey_tool
     _user_manager = user_manager
     _kb_insights = kb_insights
     _doc_manager = doc_manager
+    _feedback_survey_tool = feedback_survey_scheduler
     logger.info("管理员模块初始化完成")
 
 
@@ -74,13 +78,15 @@ def list_users():
     - keyword: 搜索关键词（username 或 display_name）
     - role: 角色过滤（可选，admin/user）
     - status: 状态过滤（可选，active/disabled）
+    - time_range_days: 统计时间范围（可选，天数，0或不传表示全部时间）
+    - min_interactions: 最小交互数筛选（可选，默认 0）
 
     响应：
     {
         "success": true,
         "message": "Success",
         "data": {
-            "users": [UserPublic...],
+            "users": [UserPublic... + interaction_count],
             "total": 100,
             "page": 1,
             "page_size": 20
@@ -94,6 +100,8 @@ def list_users():
         keyword = request.args.get('keyword', None, type=str)
         role = request.args.get('role', None, type=str)
         status = request.args.get('status', None, type=str)
+        time_range_days_raw = request.args.get('time_range_days', None, type=str)
+        min_interactions_raw = request.args.get('min_interactions', None, type=str)
 
         # 参数验证
         if page < 1:
@@ -104,6 +112,26 @@ def list_users():
             return jsonify(error_response("角色参数无效", "INVALID_PARAMETER")), 400
         if status and status not in ['active', 'disabled']:
             return jsonify(error_response("状态参数无效", "INVALID_PARAMETER")), 400
+
+        # time_range_days: 不传或 0 表示全部时间；传了必须是正整数
+        time_range_days = 0
+        if time_range_days_raw is not None and time_range_days_raw != '':
+            try:
+                time_range_days = int(time_range_days_raw)
+            except (TypeError, ValueError):
+                return jsonify(error_response("时间范围天数必须是正整数", "INVALID_PARAMETER")), 400
+            if time_range_days < 0:
+                return jsonify(error_response("时间范围天数必须是正整数", "INVALID_PARAMETER")), 400
+
+        # min_interactions: 可选，默认 0，必须是非负整数
+        min_interactions = 0
+        if min_interactions_raw is not None and min_interactions_raw != '':
+            try:
+                min_interactions = int(min_interactions_raw)
+            except (TypeError, ValueError):
+                return jsonify(error_response("最小交互数必须是非负整数", "INVALID_PARAMETER")), 400
+            if min_interactions < 0:
+                return jsonify(error_response("最小交互数必须是非负整数", "INVALID_PARAMETER")), 400
 
         # 转换 status 为 is_active 布尔值
         is_active = None
@@ -116,23 +144,77 @@ def list_users():
         if not _user_manager:
             return jsonify(error_response("用户管理服务未初始化", "SERVICE_UNAVAILABLE")), 503
 
-        offset = (page - 1) * page_size
-        users = _user_manager.list_users(
-            limit=page_size,
-            offset=offset,
-            keyword=keyword,
-            role=role,
-            is_active=is_active
+        # 导入数据库查询模块（用于统计用户提问数）
+        from datetime import datetime, timedelta
+        from ai_assistant.api.data import _chat_history_db
+
+        if not _chat_history_db:
+            return jsonify(error_response("数据服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        # 计算时间范围（与 /api/admin/stats 接口口径一致）
+        start_time_iso = None
+        if time_range_days > 0:
+            range_end_dt = datetime.now()
+            range_start_dt = range_end_dt - timedelta(days=time_range_days)
+            start_time_iso = range_start_dt.isoformat()
+
+        # 一次性统计每个用户的提问数（user_id -> count）
+        interaction_counts = _chat_history_db.get_user_interaction_counts(
+            start_time=start_time_iso
         )
 
-        # 获取总数
-        total = _user_manager.count_users(
-            keyword=keyword,
-            role=role,
-            is_active=is_active
-        )
+        if min_interactions > 0:
+            # 需要按交互数筛选，获取所有符合条件的用户（不分页）后再筛选、分页
+            candidate_total = _user_manager.count_users(
+                keyword=keyword,
+                role=role,
+                is_active=is_active
+            )
+            all_users = _user_manager.list_users(
+                limit=candidate_total,
+                offset=0,
+                keyword=keyword,
+                role=role,
+                is_active=is_active
+            ) if candidate_total > 0 else []
 
-        logger.info(f"查询用户列表: page={page}, page_size={page_size}, keyword={keyword}, role={role}, status={status}, total={total}")
+            filtered_users = []
+            for user in all_users:
+                count = interaction_counts.get(user.get('user_id'), 0)
+                user['interaction_count'] = count
+                if count >= min_interactions:
+                    filtered_users.append(user)
+
+            total = len(filtered_users)
+            offset = (page - 1) * page_size
+            users = filtered_users[offset:offset + page_size]
+        else:
+            # 原有分页逻辑
+            offset = (page - 1) * page_size
+            users = _user_manager.list_users(
+                limit=page_size,
+                offset=offset,
+                keyword=keyword,
+                role=role,
+                is_active=is_active
+            )
+
+            # 获取总数
+            total = _user_manager.count_users(
+                keyword=keyword,
+                role=role,
+                is_active=is_active
+            )
+
+            # 为每个用户附加提问数
+            for user in users:
+                user['interaction_count'] = interaction_counts.get(user.get('user_id'), 0)
+
+        logger.info(
+            f"查询用户列表: page={page}, page_size={page_size}, keyword={keyword}, "
+            f"role={role}, status={status}, time_range_days={time_range_days}, "
+            f"min_interactions={min_interactions}, total={total}"
+        )
 
         return jsonify(success_response({
             "users": users,
@@ -645,4 +727,266 @@ def reset_user_password(user_id: str):
 
     except Exception as e:
         logger.error(f"重置密码异常: {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/users/invite-feedback', methods=['POST'])
+def invite_users_feedback():
+    """
+    手动给指定用户发送反馈邀请（管理员测试接口）
+
+    请求体：
+    {
+        "user_ids": ["ou_xxx", "ou_yyy"]  # 用户 ID 数组（飞书 open_id）
+    }
+
+    响应：
+    {
+        "success": true,
+        "message": "邀请发送完成",
+        "data": {
+            "success_count": 2,
+            "failed_count": 0,
+            "total": 2,
+            "details": [
+                {"user_id": "ou_xxx", "user_name": "张三", "success": true},
+                {"user_id": "ou_yyy", "user_name": "李四", "success": false, "error": "发送失败"}
+            ]
+        }
+    }
+    """
+    try:
+        data = request.get_json()
+        if not data:
+            return jsonify(error_response("请求体不能为空", "INVALID_REQUEST")), 400
+
+        user_ids = data.get('user_ids', [])
+        if not user_ids or not isinstance(user_ids, list):
+            return jsonify(error_response("user_ids 必须是非空数组", "INVALID_PARAMETER")), 400
+
+        if len(user_ids) > 100:
+            return jsonify(error_response("单次最多邀请 100 个用户", "INVALID_PARAMETER")), 400
+
+        # 验证服务是否可用
+        if not _feedback_survey_tool:
+            return jsonify(error_response(
+                "反馈邀请工具未初始化", "SERVICE_UNAVAILABLE"
+            )), 503
+
+        if not _feedback_survey_tool.feishu_adapter:
+            return jsonify(error_response(
+                "飞书适配器未设置", "SERVICE_UNAVAILABLE"
+            )), 503
+
+        # 批量发送邀请
+        success_count = 0
+        failed_count = 0
+        details = []
+        # 单条发送间隔，避免触发飞书频控
+        import time
+        interval = getattr(_feedback_survey_tool, "SEND_INTERVAL_SECONDS", 0.5)
+
+        for idx, user_id in enumerate(user_ids):
+            user_id = str(user_id).strip()
+            if not user_id:
+                continue
+
+            if idx > 0 and interval > 0:
+                time.sleep(interval)
+
+            try:
+                # 获取用户信息（用于显示名称）
+                user_info = None
+                if _user_manager:
+                    user_info = _user_manager.get_user_by_feishu_open_id(user_id)
+
+                user_name = (
+                    (user_info.get('display_name') or user_info.get('username'))
+                    if user_info else user_id
+                ) or user_id
+
+                # 构造 user 对象（_send_private_card 需要的格式）
+                user = {
+                    "user_id": user_id,
+                    "user_name": user_name,
+                    "count": 0  # 手动邀请，不显示交互次数
+                }
+
+                # 发送私信卡片
+                if _feedback_survey_tool._send_private_card(user):
+                    # 记录邀请状态
+                    _feedback_survey_tool._record_invitation(user_id)
+                    success_count += 1
+                    details.append({
+                        "user_id": user_id,
+                        "user_name": user_name,
+                        "success": True
+                    })
+                    logger.info(
+                        f"管理员手动邀请反馈成功: user_id={user_id}, "
+                        f"user_name={user_name}, admin={request.current_user.get('username')}"
+                    )
+                else:
+                    failed_count += 1
+                    details.append({
+                        "user_id": user_id,
+                        "user_name": user_name,
+                        "success": False,
+                        "error": "发送失败"
+                    })
+                    logger.warning(
+                        f"管理员手动邀请反馈失败: user_id={user_id}, "
+                        f"user_name={user_name}"
+                    )
+
+            except Exception as e:
+                failed_count += 1
+                details.append({
+                    "user_id": user_id,
+                    "user_name": user_id,
+                    "success": False,
+                    "error": str(e)
+                })
+                logger.error(f"发送反馈邀请异常: user_id={user_id}, {e}", exc_info=True)
+
+        logger.info(
+            f"管理员批量邀请反馈完成: admin={request.current_user.get('username')}, "
+            f"total={len(user_ids)}, success={success_count}, failed={failed_count}"
+        )
+
+        return jsonify(success_response({
+            "success_count": success_count,
+            "failed_count": failed_count,
+            "total": len(user_ids),
+            "details": details
+        }, f"邀请发送完成：成功 {success_count} 个，失败 {failed_count} 个")), 200
+
+    except Exception as e:
+        logger.error(f"批量邀请反馈异常: {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/chat-history/<record_id>', methods=['DELETE'])
+def delete_chat_history(record_id: str):
+    """
+    删除问答历史记录
+
+    需要管理员权限（由 admin_bp.before_request 统一校验）。
+
+    Args:
+        record_id: 问答记录 ID（从 URL 路径获取）
+
+    响应：
+        200: {"success": true, "message": "删除成功"}
+        404: {"success": false, "message": "记录不存在", "code": "NOT_FOUND"}
+        503: {"success": false, "message": "服务未初始化", "code": "SERVICE_UNAVAILABLE"}
+        500: {"success": false, "message": "服务器内部错误", "code": "INTERNAL_ERROR"}
+    """
+    try:
+        # 导入问答历史数据库查询模块
+        from ai_assistant.api.data import _chat_history_db
+
+        if not _chat_history_db:
+            logger.warning("问答历史服务未初始化")
+            return jsonify(error_response("服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        # 调用数据库删除方法
+        success = _chat_history_db.delete(record_id)
+
+        if not success:
+            logger.warning(f"问答历史记录不存在: record_id={record_id}")
+            return jsonify(error_response("记录不存在", "NOT_FOUND")), 404
+
+        logger.info(
+            f"管理员删除问答历史: record_id={record_id}, "
+            f"admin={request.current_user.get('username')}"
+        )
+        return jsonify(success_response(message="删除成功")), 200
+
+    except Exception as e:
+        logger.error(f"删除问答历史异常: record_id={record_id}, {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/feedback/<feedback_id>', methods=['DELETE'])
+def delete_feedback(feedback_id: str):
+    """
+    删除反馈记录
+
+    需要管理员权限（由 admin_bp.before_request 统一校验）。
+
+    Args:
+        feedback_id: 反馈记录 ID（从 URL 路径获取）
+
+    响应：
+        200: {"success": true, "message": "删除成功"}
+        404: {"success": false, "message": "记录不存在", "code": "NOT_FOUND"}
+        503: {"success": false, "message": "服务未初始化", "code": "SERVICE_UNAVAILABLE"}
+        500: {"success": false, "message": "服务器内部错误", "code": "INTERNAL_ERROR"}
+    """
+    try:
+        # 导入反馈管理模块
+        from ai_assistant.api.data import _feedback_manager
+
+        if not _feedback_manager:
+            logger.warning("反馈服务未初始化")
+            return jsonify(error_response("服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        # 调用数据库删除方法
+        success = _feedback_manager.delete(feedback_id)
+
+        if not success:
+            logger.warning(f"反馈记录不存在: feedback_id={feedback_id}")
+            return jsonify(error_response("记录不存在", "NOT_FOUND")), 404
+
+        logger.info(
+            f"管理员删除反馈记录: feedback_id={feedback_id}, "
+            f"admin={request.current_user.get('username')}"
+        )
+        return jsonify(success_response(message="删除成功")), 200
+
+    except Exception as e:
+        logger.error(f"删除反馈记录异常: feedback_id={feedback_id}, {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/user-suggestions/<suggestion_id>', methods=['DELETE'])
+def delete_user_suggestion(suggestion_id: str):
+    """
+    删除用户意见记录
+
+    需要管理员权限（由 admin_bp.before_request 统一校验）。
+
+    Args:
+        suggestion_id: 用户意见记录 ID（从 URL 路径获取）
+
+    响应：
+        200: {"success": true, "message": "删除成功"}
+        404: {"success": false, "message": "记录不存在", "code": "NOT_FOUND"}
+        503: {"success": false, "message": "服务未初始化", "code": "SERVICE_UNAVAILABLE"}
+        500: {"success": false, "message": "服务器内部错误", "code": "INTERNAL_ERROR"}
+    """
+    try:
+        # 导入用户意见数据库查询模块
+        from ai_assistant.api.data import _user_suggestion_db
+
+        if not _user_suggestion_db:
+            logger.warning("用户意见服务未初始化")
+            return jsonify(error_response("服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        # 调用数据库删除方法
+        success = _user_suggestion_db.delete(suggestion_id)
+
+        if not success:
+            logger.warning(f"用户意见记录不存在: suggestion_id={suggestion_id}")
+            return jsonify(error_response("记录不存在", "NOT_FOUND")), 404
+
+        logger.info(
+            f"管理员删除用户意见: suggestion_id={suggestion_id}, "
+            f"admin={request.current_user.get('username')}"
+        )
+        return jsonify(success_response(message="删除成功")), 200
+
+    except Exception as e:
+        logger.error(f"删除用户意见异常: suggestion_id={suggestion_id}, {e}", exc_info=True)
         return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500

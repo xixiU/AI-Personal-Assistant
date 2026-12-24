@@ -28,7 +28,8 @@
         listUsers: async function (p) {
             var res = await App.get('/api/admin/users' + App.qs({
                 page: p.page, page_size: p.page_size,
-                keyword: p.keyword, role: p.role, status: p.status
+                keyword: p.keyword, role: p.role, status: p.status,
+                time_range_days: p.time_range_days, min_interactions: p.min_interactions
             }));
             var d = res.data || {};
             return { users: d.users || [], total: d.total || 0, page: d.page, page_size: d.page_size };
@@ -49,6 +50,14 @@
         resetPassword: function (userId, newPassword) {
             return App.post('/api/admin/users/' + enc(userId) + '/reset-password',
                 newPassword ? { new_password: newPassword } : {});
+        },
+        /**
+         * 手动给指定飞书用户发送反馈邀请卡片（管理员测试接口）
+         * @param {string[]} userIds 飞书 open_id 数组
+         * data: {success_count, failed_count, total, details:[{user_id, user_name, success, error?}]}
+         */
+        inviteFeedback: function (userIds) {
+            return App.post('/api/admin/users/invite-feedback', { user_ids: userIds });
         },
 
         // ---------- 统计（单接口）----------
@@ -77,6 +86,12 @@
             var d = res.data || {};
             return { feedbacks: d.feedbacks || [], total: d.total || 0, stats: d.stats || {} };
         },
+        /** data {suggestions:[{suggestion_id, user_id, user_name, content, source, status, created_at, processed_at, admin_note, extra_data}], total, page, page_size, stats} */
+        userSuggestions: async function (params) {
+            var res = await App.get('/api/data/user-suggestions' + App.qs(params));
+            var d = res.data || {};
+            return { suggestions: d.suggestions || [], total: d.total || 0, stats: d.stats || {} };
+        },
 
         // ---------- 词云 ----------
         /** data [{word, count}] */
@@ -98,6 +113,20 @@
         kbInsights: async function (days) {
             var res = await App.get('/api/admin/kb-insights' + App.qs({ days: days }));
             return res.data || {};
+        },
+
+        // ---------- 删除测试数据 ----------
+        /** 删除问答历史记录，返回 200 */
+        deleteChatHistory: function (recordId) {
+            return App.del('/api/admin/chat-history/' + enc(recordId));
+        },
+        /** 删除反馈记录，返回 200 */
+        deleteFeedback: function (feedbackId) {
+            return App.del('/api/admin/feedback/' + enc(feedbackId));
+        },
+        /** 删除用户意见，返回 200 */
+        deleteUserSuggestion: function (suggestionId) {
+            return App.del('/api/admin/user-suggestions/' + enc(suggestionId));
         }
     };
 

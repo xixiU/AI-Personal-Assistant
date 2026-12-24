@@ -43,15 +43,27 @@
                             <option value="active">正常</option>
                             <option value="disabled">已停用</option>
                         </select>
+                        <select class="select" id="timeRangeFilter">
+                            <option value="0">全部时间</option>
+                            <option value="7">最近7天</option>
+                            <option value="30">最近30天</option>
+                            <option value="90">最近90天</option>
+                            <option value="180">最近180天</option>
+                        </select>
+                        <input class="input" id="minInteractions" type="number" placeholder="最少交互次数" min="0" style="width:140px">
                         <button class="btn btn-ghost" id="searchBtn" type="button">查询</button>
+                    </div>
+                    <div class="toolbar" id="batchToolbar">
+                        <span class="batch-hint" id="selectedCount">已选 0 个</span>
+                        <button class="btn btn-primary btn-sm" id="batchInviteBtn" type="button" disabled>批量邀请反馈</button>
                     </div>
                 </div>
                 <div class="table-wrap">
                     <table class="table users-table">
                         <thead>
-                            <tr><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>飞书</th><th>创建时间</th><th>最近登录</th><th>操作</th></tr>
+                            <tr><th class="col-check"><input type="checkbox" id="checkAll" aria-label="全选"></th><th>用户名</th><th>显示名</th><th>角色</th><th>状态</th><th>飞书</th><th>创建时间</th><th>最近登录</th><th class="sortable" data-sort="interactions">提问数 <span class="sort-icon"></span></th><th>操作</th></tr>
                         </thead>
-                        <tbody id="userRows"><tr><td colspan="8" class="empty">加载中…</td></tr></tbody>
+                        <tbody id="userRows"><tr><td colspan="10" class="empty">加载中…</td></tr></tbody>
                     </table>
                 </div>
                 <div class="pager">
