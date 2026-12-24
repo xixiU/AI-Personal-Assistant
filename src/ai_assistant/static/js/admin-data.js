@@ -283,7 +283,7 @@
             neverHint.textContent = '共 ' + fmtNum(refs.never_referenced_count) +
                 ' 篇（最多显示 ' + never.length + ' 篇）';
             $('kbNeverReferenced').innerHTML = never.map(function (doc) {
-                return '<div style="padding:4px 0;font-size:13px">' + docLink(doc.title, doc.url, doc.token) + '</div>';
+                return '<div class="kb-doc-item">' + docLink(doc.title, doc.url, doc.token) + '</div>';
             }).join('');
         }
 

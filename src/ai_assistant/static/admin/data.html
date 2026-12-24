@@ -45,12 +45,31 @@
         #kbInsightsCard table.table td { word-break: break-word; }
         #kbInsightsCard table.table a { color: var(--primary); text-decoration: none; }
         #kbInsightsCard table.table a:hover { text-decoration: underline; }
-        /* 从未被引用文档列表：固定最大高度、内部滚动（仅包裹列表项，空态/提示在滚动区外） */
-        .kb-scroll-list {
+        /* 文档引用排行 / 从未被引用 两块并排：右侧宽度为左侧的 2 倍，窄屏堆叠 */
+        .grid-2.kb-docs-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); }
+        @media (max-width: 900px) {
+            .grid-2.kb-docs-grid { grid-template-columns: 1fr; }
+        }
+        /* 两块文档面板共用同一滚动窗口规格：固定最大高度、内部滚动 */
+        .kb-scroll-list,
+        .kb-table-scroll {
             max-height: 300px;
             overflow-y: auto;
             padding-right: 4px;
         }
+        /* 左侧排行表：表头在滚动区内吸顶 */
+        .kb-table-scroll thead th { position: sticky; top: 0; z-index: 1; }
+        /* 右侧从未被引用列表：行样式与左侧表格行一致（分割线/字号/链接色） */
+        .kb-doc-item {
+            padding: 8px 12px;
+            font-size: 14px;
+            border-bottom: 1px solid var(--border);
+            word-break: break-word;
+        }
+        .kb-doc-item:last-child { border-bottom: none; }
+        .kb-doc-item:hover { background: var(--surface-2); }
+        .kb-doc-item a { color: var(--primary); text-decoration: none; }
+        .kb-doc-item a:hover { text-decoration: underline; }
     </style>
 </head>
 <body data-scope="admin">
@@ -173,11 +192,11 @@
                         </div>
                     </div>
 
-                    <div class="grid-2">
+                    <div class="grid-2 kb-docs-grid">
                         <div class="kb-panel">
                             <div class="card-head"><h2>文档引用频次排行</h2></div>
                             <div class="card-body">
-                                <div class="table-wrap">
+                                <div class="table-wrap kb-table-scroll">
                                     <table class="table">
                                         <thead><tr><th>文档</th><th>引用次数</th><th>最近引用</th></tr></thead>
                                         <tbody id="kbDocTopRows"><tr><td colspan="3" class="empty">加载中…</td></tr></tbody>
