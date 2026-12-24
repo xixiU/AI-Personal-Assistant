@@ -346,6 +346,53 @@ class ChatHistoryDBQuery:
             logger.error(f"获取高频问题失败: {e}", exc_info=True)
             return []
 
+    def get_user_interaction_counts(
+        self,
+        start_time: Optional[str] = None,
+        end_time: Optional[str] = None,
+    ) -> Dict[str, int]:
+        """
+        统计每个用户的提问数（按 user_id 分组，覆盖所有用户而非 Top N）
+
+        Args:
+            start_time: 开始时间（ISO 8601 格式），不传表示不限开始时间
+            end_time: 结束时间（ISO 8601 格式），不传表示不限结束时间
+
+        Returns:
+            用户 ID 到提问数的映射，格式: {"user_id": 30, ...}
+        """
+        try:
+            with self.db_manager.get_session() as session:
+                query_obj = session.query(
+                    ChatHistoryDB.user_id,
+                    func.count(ChatHistoryDB.record_id).label('count')
+                ).filter(
+                    ChatHistoryDB.user_id.isnot(None),
+                    ChatHistoryDB.user_id != ''
+                )
+
+                if start_time:
+                    try:
+                        start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                        query_obj = query_obj.filter(ChatHistoryDB.timestamp >= start_dt)
+                    except ValueError:
+                        logger.warning(f"无效的 start_time 格式: {start_time}")
+
+                if end_time:
+                    try:
+                        end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+                        query_obj = query_obj.filter(ChatHistoryDB.timestamp <= end_dt)
+                    except ValueError:
+                        logger.warning(f"无效的 end_time 格式: {end_time}")
+
+                results = query_obj.group_by(ChatHistoryDB.user_id).all()
+
+                return {row.user_id: row.count for row in results}
+
+        except Exception as e:
+            logger.error(f"统计用户提问数失败: {e}", exc_info=True)
+            return {}
+
     def get_top_users(self, limit: int = 10, days: int = 30) -> List[Dict]:
         """
         获取活跃用户 Top N
@@ -565,9 +612,9 @@ class ChatHistoryDBQuery:
                 start_date = datetime.now() - timedelta(days=days)
 
                 # 查询所有记录的 metadata
-                query_obj = session.query(ChatHistoryDB.metadata).filter(
+                query_obj = session.query(ChatHistoryDB.extra_data).filter(
                     ChatHistoryDB.timestamp >= start_date,
-                    ChatHistoryDB.metadata.isnot(None)
+                    ChatHistoryDB.extra_data.isnot(None)
                 )
 
                 results = query_obj.all()
@@ -575,7 +622,7 @@ class ChatHistoryDBQuery:
                 # 统计各模式的数量
                 mode_counts: Dict[str, int] = {}
                 for row in results:
-                    metadata = row.metadata if row.metadata else {}
+                    metadata = row.extra_data if row.extra_data else {}
                     mode = metadata.get('mode', 'normal')
                     mode_counts[mode] = mode_counts.get(mode, 0) + 1
 
@@ -588,3 +635,35 @@ class ChatHistoryDBQuery:
         except Exception as e:
             logger.error(f"获取对话模式分布失败: {e}", exc_info=True)
             return {}
+
+    def delete(self, record_id: str) -> bool:
+        """
+        删除对话历史记录
+
+        Args:
+            record_id: 记录 ID
+
+        Returns:
+            删除成功返回 True，失败或记录不存在返回 False
+        """
+        try:
+            with self.db_manager.get_session() as session:
+                # 查询记录
+                record = session.query(ChatHistoryDB).filter(
+                    ChatHistoryDB.record_id == record_id
+                ).first()
+
+                # 记录不存在
+                if not record:
+                    logger.warning(f"对话历史记录不存在: {record_id}")
+                    return False
+
+                # 物理删除（事务由 get_session 统一提交）
+                session.delete(record)
+
+                logger.info(f"成功删除对话历史记录: {record_id}")
+                return True
+
+        except Exception as e:
+            logger.error(f"删除对话历史记录失败: {record_id}, 错误: {e}", exc_info=True)
+            return False
