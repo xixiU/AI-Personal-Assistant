@@ -343,7 +343,7 @@ def get_stats():
     获取管理后台数据统计
 
     请求参数：
-    - range: 统计范围（可选，7d/30d/90d，默认 7d）
+    - days: 统计最近 N 天（可选，1-365，默认 7）
 
     响应：
     {
@@ -352,30 +352,31 @@ def get_stats():
         "data": {
             "summary": {
                 "total_questions": int,
-                "total_conversations": int,
+                "total_sessions": int,
                 "active_users": int,
+                "total_users": int,
                 "total_feedbacks": int,
-                "feedback_rate": float
+                "feedback_rate": float,
+                "like_count": int,
+                "dislike_count": int,
+                "like_rate": float
             },
-            "daily": [{"date": "2024-01-01", "count": 100}, ...],
+            "trend_data": [{"date": "2024-01-01", "questions": 100, "active_users": 10, "likes": 5, "dislikes": 2}, ...],
             "top_questions": [{"query": "...", "count": 50}, ...],
             "top_users": [{"user_name": "...", "count": 30}, ...],
             "sources": {"feishu": 100, "web": 50, "wechat": 20},
-            "range": "7d"
+            "mode_distribution": {"normal": 100, "rag": 50, ...},
+            "range": {"start_date": "2024-01-01", "end_date": "2024-01-07"}
         }
     }
     """
     try:
         # 获取查询参数
-        range_param = request.args.get('range', '7d', type=str)
+        days = request.args.get('days', 7, type=int)
 
         # 参数验证
-        if range_param not in ['7d', '30d', '90d']:
-            return jsonify(error_response("范围参数无效", "INVALID_PARAMETER")), 400
-
-        # 解析天数
-        days_map = {'7d': 7, '30d': 30, '90d': 90}
-        days = days_map[range_param]
+        if days < 1 or days > 365:
+            return jsonify(error_response("天数必须在 1-365 之间", "INVALID_PARAMETER")), 400
 
         # 需要注入的数据库查询模块
         from ai_assistant.api.data import _chat_history_db, _feedback_manager
@@ -384,13 +385,22 @@ def get_stats():
             return jsonify(error_response("数据服务未初始化", "SERVICE_UNAVAILABLE")), 503
 
         # 1. 汇总统计
-        total_questions = _chat_history_db.count()
-        total_conversations = _chat_history_db.count()  # 暂时与问答数相同，后续可按 session 去重
+        # 问答总数/会话数/反馈统计均按所选时间范围过滤（与活跃用户、趋势图口径一致）
+        from datetime import datetime, timedelta
+        range_end_dt = datetime.now()
+        range_start_dt = range_end_dt - timedelta(days=days)
+        range_start_iso = range_start_dt.isoformat()
+
+        total_questions = _chat_history_db.count(start_time=range_start_iso)
+        total_sessions = _chat_history_db.count_sessions(start_time=range_start_iso)
         active_users = _chat_history_db.get_active_users_count(days=days)
 
-        # 获取反馈统计（包含点赞/点踩数量）
-        feedback_stats = _feedback_manager.get_stats()
-        total_feedbacks = _feedback_manager.count()
+        # 获取注册用户总数
+        total_users = _user_manager.count_users() if _user_manager else 0
+
+        # 获取反馈统计（包含点赞/点踩数量），同样限定时间范围
+        feedback_stats = _feedback_manager.get_stats(start_time=range_start_iso)
+        total_feedbacks = _feedback_manager.count(start_time=range_start_iso)
         like_count = feedback_stats.get('like_count', 0)
         dislike_count = feedback_stats.get('dislike_count', 0)
         like_rate = feedback_stats.get('like_rate', 0.0)
@@ -400,8 +410,9 @@ def get_stats():
 
         summary = {
             "total_questions": total_questions,
-            "total_conversations": total_conversations,
+            "total_sessions": total_sessions,
             "active_users": active_users,
+            "total_users": total_users,
             "total_feedbacks": total_feedbacks,
             "feedback_rate": round(feedback_rate, 2),
             "like_count": like_count,
@@ -456,7 +467,11 @@ def get_stats():
         # 6. 对话模式分布
         mode_distribution = _chat_history_db.get_mode_distribution(days=days)
 
-        logger.info(f"查询管理后台统计: range={range_param}, total_questions={total_questions}")
+        # 7. 计算时间范围（与底层查询逻辑一致）
+        start_date = str(range_start_dt.date())
+        end_date = str(range_end_dt.date())
+
+        logger.info(f"查询管理后台统计: days={days}, total_questions={total_questions}")
 
         return jsonify(success_response({
             "summary": summary,
@@ -465,7 +480,10 @@ def get_stats():
             "top_users": top_users,
             "sources": sources,
             "mode_distribution": mode_distribution,
-            "range": range_param
+            "range": {
+                "start_date": start_date,
+                "end_date": end_date
+            }
         })), 200
 
     except Exception as e:

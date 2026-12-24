@@ -183,6 +183,44 @@ class ChatHistoryDBQuery:
             logger.error(f"统计对话历史失败: {e}", exc_info=True)
             return 0
 
+    def count_sessions(self, start_time: Optional[str] = None, end_time: Optional[str] = None) -> int:
+        """
+        统计去重会话数（按 session_id 去重）
+
+        Args:
+            start_time: 开始时间（ISO 8601）
+            end_time: 结束时间（ISO 8601）
+
+        Returns:
+            去重后的 session_id 数量
+        """
+        try:
+            with self.db_manager.get_session() as session:
+                query_obj = session.query(
+                    func.count(func.distinct(ChatHistoryDB.session_id))
+                )
+
+                if start_time:
+                    try:
+                        start_dt = datetime.fromisoformat(start_time.replace('Z', '+00:00'))
+                        query_obj = query_obj.filter(ChatHistoryDB.timestamp >= start_dt)
+                    except ValueError:
+                        pass
+
+                if end_time:
+                    try:
+                        end_dt = datetime.fromisoformat(end_time.replace('Z', '+00:00'))
+                        query_obj = query_obj.filter(ChatHistoryDB.timestamp <= end_dt)
+                    except ValueError:
+                        pass
+
+                total = query_obj.scalar()
+                return total or 0
+
+        except Exception as e:
+            logger.error(f"统计会话数失败: {e}", exc_info=True)
+            return 0
+
     def get_daily_stats(self, days: int = 7) -> List[Dict]:
         """
         获取每日问答趋势统计
