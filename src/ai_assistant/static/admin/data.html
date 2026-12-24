@@ -45,6 +45,12 @@
         #kbInsightsCard table.table td { word-break: break-word; }
         #kbInsightsCard table.table a { color: var(--primary); text-decoration: none; }
         #kbInsightsCard table.table a:hover { text-decoration: underline; }
+        /* 从未被引用文档列表：固定最大高度、内部滚动（仅包裹列表项，空态/提示在滚动区外） */
+        .kb-scroll-list {
+            max-height: 300px;
+            overflow-y: auto;
+            padding-right: 4px;
+        }
     </style>
 </head>
 <body data-scope="admin">
@@ -181,7 +187,10 @@
                         </div>
                         <div class="kb-panel">
                             <div class="card-head"><h2>从未被引用的文档</h2></div>
-                            <div class="card-body"><div class="bar-list" id="kbNeverReferenced"><div class="empty">加载中…</div></div></div>
+                            <div class="card-body">
+                                <div class="hint" id="kbNeverReferencedHint" style="margin-bottom:8px"></div>
+                                <div id="kbNeverReferenced" class="kb-scroll-list"><div class="empty">加载中…</div></div>
+                            </div>
                         </div>
                     </div>
 

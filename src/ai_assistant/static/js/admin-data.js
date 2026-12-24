@@ -271,18 +271,20 @@
         }).join('') : '<tr><td colspan="3" class="empty">暂无引用数据（需采集 retrieved_docs 后才产生）</td></tr>';
 
         var never = refs.never_referenced || [];
+        var neverHint = $('kbNeverReferencedHint');
         if (!refs.catalog_available) {
+            neverHint.textContent = '';
             $('kbNeverReferenced').innerHTML = '<div class="empty">知识库文档清单不可用</div>';
         } else if (!never.length) {
+            neverHint.textContent = '';
             $('kbNeverReferenced').innerHTML = '<div class="empty">' +
                 (refs.catalog_size ? '全部文档均有引用' : '暂无数据') + '</div>';
         } else {
-            var neverHtml = '<div class="hint" style="margin-bottom:8px">共 ' +
-                fmtNum(refs.never_referenced_count) + ' 篇（最多显示 ' + never.length + ' 篇）</div>';
-            neverHtml += never.map(function (doc) {
+            neverHint.textContent = '共 ' + fmtNum(refs.never_referenced_count) +
+                ' 篇（最多显示 ' + never.length + ' 篇）';
+            $('kbNeverReferenced').innerHTML = never.map(function (doc) {
                 return '<div style="padding:4px 0;font-size:13px">' + docLink(doc.title, doc.url, doc.token) + '</div>';
             }).join('');
-            $('kbNeverReferenced').innerHTML = neverHtml;
         }
 
         // 6. 点踩关联文档
@@ -305,6 +307,8 @@
             renderKbInsights(d);
         } catch (err) {
             if (err.status === 401) return;
+            var neverHintOnErr = $('kbNeverReferencedHint');
+            if (neverHintOnErr) neverHintOnErr.textContent = '';
             ['kbFallbackReasons', 'kbErrorReasons', 'kbNeverReferenced'].forEach(function (id) {
                 var el = $(id);
                 if (el) failBox(el, err);
