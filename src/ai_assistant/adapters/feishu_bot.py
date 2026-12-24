@@ -2064,12 +2064,16 @@ class FeishuBotAdapter(IMAdapter):
 
                 # 使用已有实例，避免重复初始化
                 if not self.chat_history_manager:
-                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+                    # 反馈已保存成功，返回成功提示（降级：不更新卡片）
+                    logger.warning(f"⚠️ 反馈已保存但对话历史管理器未初始化: record_id={record_id}")
+                    return {"toast": {"type": "success", "content": "✅ 感谢您的反馈"}}
 
                 history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
-                    return {"toast": {"type": "error", "content": "无法找到原始消息"}}
+                    # 反馈已保存成功，返回成功提示（降级：不更新卡片）
+                    logger.warning(f"⚠️ 反馈已保存但查询历史记录失败: record_id={record_id}")
+                    return {"toast": {"type": "success", "content": "✅ 感谢您的反馈"}}
 
                 # 获取所有反馈
                 feedbacks = feedback_mgr.get_feedbacks_by_record_id(record_id)
@@ -2235,12 +2239,16 @@ class FeishuBotAdapter(IMAdapter):
 
                 # 使用已有实例，避免重复初始化
                 if not self.chat_history_manager:
-                    return {"toast": {"type": "error", "content": "对话历史管理器未初始化"}}
+                    # 反馈已保存成功，返回成功提示（降级：不更新卡片）
+                    logger.warning(f"⚠️ 点赞反馈已保存但对话历史管理器未初始化: record_id={record_id}")
+                    return {"toast": {"type": "success", "content": "✅ 感谢您的点赞反馈"}}
 
                 history_record = self.chat_history_manager.get_record_by_id(record_id)
 
                 if not history_record:
-                    return {"toast": {"type": "error", "content": "无法找到原始消息"}}
+                    # 反馈已保存成功，返回成功提示（降级：不更新卡片）
+                    logger.warning(f"⚠️ 点赞反馈已保存但查询历史记录失败: record_id={record_id}")
+                    return {"toast": {"type": "success", "content": "✅ 感谢您的点赞反馈"}}
 
                 # 获取所有反馈
                 feedbacks = feedback_mgr.get_feedbacks_by_record_id(record_id)
