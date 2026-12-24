@@ -59,7 +59,7 @@ def test_normal_path_not_affected():
     """测试：索引就绪时正常流程不受影响"""
     # 创建 mock doc_manager（索引就绪）
     doc_manager = Mock(spec=FeishuDocManager)
-    doc_manager.get_documents_by_query.return_value = "## 相关文档\n这是文档内容"
+    doc_manager.get_documents_by_query.return_value = ("## 相关文档\n这是文档内容", [])
 
     # 创建 Provider 并 mock Anthropic client
     with patch('ai_assistant.providers.anthropic_provider.anthropic.Anthropic') as mock_anthropic:
@@ -81,10 +81,14 @@ def test_normal_path_not_affected():
             Message(role="user", content=[Content(type="text", data="测试问题")], timestamp=datetime.now())
         ]
 
-        reply = provider.send_message(messages)
+        result = provider.send_message(messages)
 
-        # 验证：调用了 API 并返回正常回复
+        # 验证：调用了 API 并返回正常回复（Anthropic _send_with_context 返回 (reply, metadata)）
+        assert isinstance(result, tuple) and len(result) == 2, result
+        reply, metadata = result
         assert reply == "这是 AI 的回复"
+        assert metadata["mode"] == "rag"
+        assert metadata["doc_count"] == 1
         assert mock_client.messages.create.call_count == 1
 
 
@@ -101,7 +105,7 @@ def test_base_get_doc_context_no_manager():
     p = DummyProvider()
     assert p.doc_manager is None
     msgs = [Message(role="user", content=[Content(type="text", data="hi")], timestamp=None)]
-    assert p._get_doc_context(msgs) == ""
+    assert p._get_doc_context(msgs) == ("", [])
 
 
 def test_base_send_message_short_circuits_on_indexing():
