@@ -176,6 +176,9 @@ class ChatHistoryManager:
         """
         批量查询对话记录
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库中未命中的 ID 再降级查询历史 JSONL 文件（兼容历史数据）。
+
         Args:
             record_ids: 记录 ID 列表
 
@@ -185,9 +188,32 @@ class ChatHistoryManager:
         if not record_ids:
             return {}
 
-        result = {}
+        result: Dict[str, dict] = {}
         remaining_ids = set(record_ids)
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                with self.db_manager.get_session() as session:
+                    db_records = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.record_id.in_(list(remaining_ids))
+                    ).all()
+                    for db_record in db_records:
+                        result[db_record.record_id] = db_record.to_dict()
+                        remaining_ids.discard(db_record.record_id)
+                    if db_records:
+                        logger.debug(
+                            f"数据库批量查询记录: 命中 {len(db_records)} 条，剩余 {len(remaining_ids)} 条"
+                        )
+            except Exception as e:
+                logger.warning(f"数据库批量查询记录失败，降级读取 JSONL: error={e}")
+
+        # 全部命中则无需扫描 JSONL
+        if not remaining_ids:
+            return result
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         with self._lock:
             # 从今天往前遍历最多 7 天
             for days_ago in range(7):
@@ -227,6 +253,9 @@ class ChatHistoryManager:
         用于"用户引用某条消息追问"时，从持久化历史里重建整条引用链的完整问答，
         不受内存上下文窗口(max_messages)、会话过期(session_timeout)、进程重启影响。
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级查询历史 JSONL 文件。
+
         Args:
             context_key: 引用链标识（飞书 root_id 或链首 message_id）
             days: 向前回溯的天数（默认 7 天，覆盖 jsonl 按天归档）
@@ -238,6 +267,32 @@ class ChatHistoryManager:
         if not context_key:
             return []
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                cutoff = datetime.now() - timedelta(days=days)
+                with self.db_manager.get_session() as session:
+                    # 先按时间倒序取最近 max_records 条，再反转为升序（与 JSONL 逻辑一致：
+                    # 保留最近 N 轮，返回最早在前）。timestamp 精度仅到秒，同秒记录用
+                    # created_at（微秒精度）做次级排序，保证插入顺序稳定。
+                    db_records = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.context_key == context_key,
+                        ChatHistoryDB.timestamp >= cutoff,
+                    ).order_by(
+                        ChatHistoryDB.timestamp.desc(),
+                        ChatHistoryDB.created_at.desc(),
+                    ).limit(max_records).all()
+                    if db_records:
+                        matched = [r.to_dict() for r in reversed(db_records)]
+                        logger.debug(
+                            f"数据库查询引用链 context_key={context_key}: 找到 {len(matched)} 条记录"
+                        )
+                        return matched
+            except Exception as e:
+                logger.warning(f"数据库查询引用链失败，降级读取 JSONL: context_key={context_key}, error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         matched: List[dict] = []
         with self._lock:
             # 从今天往前遍历；同一条链可能跨天，需合并多个 jsonl
