@@ -3,7 +3,8 @@
 
 按天保存用户对 AI 回答的反馈数据，支持查询指定 session 的负反馈记录。
 用于在同 session 的后续对话中通过 Prompt 注入方式改进 AI 回答质量。
-同时写入数据库，支持结构化查询。
+从 2026-12 版本起仅写入数据库，不再写入 JSONL 文件；
+历史 JSONL 文件仍可读取，用于数据迁移和历史查询。
 """
 
 import json
@@ -16,7 +17,7 @@ from loguru import logger
 
 
 class FeedbackManager:
-    """用户反馈数据持久化管理（双写：JSONL + 数据库）"""
+    """用户反馈数据持久化管理（从 2026-12 版本起仅写数据库；读取兼容历史 JSONL）"""
 
     def __init__(self, feedback_dir: str = "./data/feedback", db_manager=None):
         """
@@ -83,7 +84,7 @@ class FeedbackManager:
             "user_id": user_id or "",
         }
 
-        # 双写：先写数据库，成功后再写文件
+        # 从 2026-12 版本起仅写数据库，不再写入 JSONL 文件
         if self.db_manager:
             try:
                 from ai_assistant.models import FeedbackDB
@@ -99,24 +100,13 @@ class FeedbackManager:
                 logger.debug(f"数据库写入成功: feedback_id={feedback_id}")
             except Exception as e:
                 # 数据库写入失败不阻塞流程，记录错误日志
-                logger.error(f"数据库写入失败，仅写入文件: feedback_id={feedback_id}, error={e}", exc_info=True)
+                logger.error(f"数据库写入失败: feedback_id={feedback_id}, error={e}", exc_info=True)
 
-        # 按天保存到 JSONL 文件
-        today = datetime.now().strftime("%Y-%m-%d")
-        file_path = self.feedback_dir / f"{today}.jsonl"
-
-        with self._lock:
-            try:
-                with open(file_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
-                logger.info(
-                    f"保存反馈成功: feedback_id={feedback_id}, "
-                    f"type={feedback_type}, session={session_id}, "
-                    f"record_id={record_id}"
-                )
-            except Exception as e:
-                logger.error(f"保存反馈失败: {e}", exc_info=True)
-                raise
+        logger.info(
+            f"保存反馈成功: feedback_id={feedback_id}, "
+            f"type={feedback_type}, session={session_id}, "
+            f"record_id={record_id}"
+        )
 
         return feedback_id
 

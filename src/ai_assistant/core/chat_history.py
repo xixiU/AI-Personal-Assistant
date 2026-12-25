@@ -1,8 +1,8 @@
 """
 用户提问历史持久化
 
-按天保存所有用户提问和 AI 回复到 JSONL 文件，用于后续分析和产品优化。
-同时写入数据库，支持结构化查询。
+从 2026-12 版本起仅写入数据库，不再写入 JSONL 文件。
+历史 JSONL 文件仍可读取，用于数据迁移和历史查询。
 """
 
 import json
@@ -15,7 +15,7 @@ from loguru import logger
 
 
 class ChatHistoryManager:
-    """用户提问历史持久化管理（双写：JSONL + 数据库）"""
+    """用户提问历史持久化管理（从 2026-12 版本起仅写数据库；读取兼容历史 JSONL）"""
 
     def __init__(self, history_dir: str = "./data/chat_history", db_manager=None):
         self.history_dir = Path(history_dir)
@@ -92,21 +92,9 @@ class ChatHistoryManager:
         if metadata:
             record["metadata"] = metadata
 
-        # 双写：先写文件（必须成功），再写数据库（可选）
+        # 从 2026-12 版本起仅写数据库，不再写入 JSONL 文件
 
-        # 1. 先写 JSONL 文件（主存储，必须成功）
-        today = datetime.now().strftime("%Y-%m-%d")
-        file_path = self.history_dir / f"{today}.jsonl"
-
-        with self._lock:
-            try:
-                with open(file_path, "a", encoding="utf-8") as f:
-                    f.write(json.dumps(record, ensure_ascii=False) + "\n")
-            except Exception as e:
-                logger.error(f"保存对话历史失败: {e}")
-                raise  # 文件写入失败则抛出异常
-
-        # 2. 再写数据库（辅助查询，失败不影响）
+        # 写数据库（失败不影响主流程）
         if self.db_manager and user_id:
             try:
                 from ai_assistant.models import ChatHistoryDB
@@ -125,7 +113,7 @@ class ChatHistoryManager:
                 logger.debug(f"数据库写入成功: record_id={record_id}, user_id={user_id[:8]}...")
             except Exception as e:
                 # 数据库写入失败不阻塞流程，记录错误日志
-                logger.error(f"数据库写入失败（文件已保存）: record_id={record_id}, error={e}", exc_info=True)
+                logger.error(f"数据库写入失败: record_id={record_id}, error={e}", exc_info=True)
 
         return record_id
 
