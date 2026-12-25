@@ -667,3 +667,30 @@ class ChatHistoryDBQuery:
         except Exception as e:
             logger.error(f"删除对话历史记录失败: {record_id}, 错误: {e}", exc_info=True)
             return False
+
+    def get_records_by_ids(self, record_ids: List[str]) -> Dict[str, dict]:
+        """
+        批量查询对话历史记录（用于反馈记录关联查询）
+
+        Args:
+            record_ids: 记录 ID 列表
+
+        Returns:
+            {record_id: record_dict} 字典，未找到的 ID 不在结果中
+        """
+        if not record_ids:
+            return {}
+
+        try:
+            with self.db_manager.get_session() as session:
+                db_records = session.query(ChatHistoryDB).filter(
+                    ChatHistoryDB.record_id.in_(record_ids)
+                ).all()
+
+                result = {r.record_id: r.to_dict() for r in db_records}
+                logger.debug(f"批量查询记录: 请求 {len(record_ids)} 条，命中 {len(result)} 条")
+                return result
+
+        except Exception as e:
+            logger.error(f"批量查询记录失败: {e}", exc_info=True)
+            return {}

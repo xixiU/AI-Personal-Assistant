@@ -286,8 +286,26 @@ def get_feedback():
             source=source
         )
 
-        # 如果需要关联查询对话记录的 query 和 response，可以在这里补充
-        # 当前先返回反馈记录本身
+        # 关联查询对话记录的 query 和 answer
+        if feedbacks and _chat_history_db:
+            # 提取所有 record_id
+            record_ids = [fb.get("record_id") for fb in feedbacks if fb.get("record_id")]
+            if record_ids:
+                # 批量查询对话历史
+                chat_records = _chat_history_db.get_records_by_ids(record_ids)
+                # 补充 query 和 answer 到每个反馈记录
+                for fb in feedbacks:
+                    record_id = fb.get("record_id")
+                    if record_id and record_id in chat_records:
+                        chat_record = chat_records[record_id]
+                        fb["query"] = chat_record.get("query", "")
+                        fb["answer"] = chat_record.get("answer", "")
+                    else:
+                        # 未找到对应的对话记录（可能是历史数据或已删除）
+                        fb["query"] = ""
+                        fb["answer"] = ""
+                logger.debug(f"关联查询对话记录: {len(record_ids)} 条反馈，命中 {len(chat_records)} 条对话")
+
         logger.info(f"查询反馈数据: page={page}, user_id={user_id}, type={feedback_type}, total={total}")
 
         return jsonify(success_response({
