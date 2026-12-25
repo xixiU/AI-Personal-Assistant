@@ -17,7 +17,7 @@
     var SUGGESTION_SOURCE_TEXT = { manual: '直接发送', scheduled: '定时邀请' };
     var SUGGESTION_STATUS_TEXT = { pending: '待处理', processed: '已处理', closed: '已关闭' };
     var SUGGESTION_STATUS_BADGE = { pending: 'amber', processed: 'green', closed: 'blue' };
-    var state = { days: 7, tab: 'history', kind: 'feedback', page: 1, total: 0, rows: [] };
+    var state = { days: 7, tab: 'history', page: 1, total: 0, rows: [] };
 
     $('sideName').textContent = me.display_name || me.name || me.username || '';
     $('navData').href = App.url.adminData();
@@ -459,7 +459,7 @@
         '<option value="manual">直接发送</option><option value="scheduled">定时邀请</option>';
 
     function isSuggestionView() {
-        return state.tab === 'feedback' && state.kind === 'suggestion';
+        return state.tab === 'suggestion';
     }
 
     function currentHeads() {
@@ -471,8 +471,7 @@
     function syncFilterVisibility() {
         var onFeedbackTab = state.tab === 'feedback';
         var suggestion = isSuggestionView();
-        $('fKind').hidden = !onFeedbackTab;
-        $('fType').hidden = !(onFeedbackTab && !suggestion);
+        $('fType').hidden = !onFeedbackTab;
         $('fStatus').hidden = !suggestion;
         $('fKeyword').hidden = state.tab !== 'history';
         var mode = suggestion ? 'suggestion' : 'msg';
@@ -569,7 +568,7 @@
         if (endDate) {
             params.end_time = endDate;
         }
-        var tab = state.tab, kind = state.kind, page = state.page;
+        var tab = state.tab, page = state.page;
         try {
             var res;
             if (state.tab === 'history') {
@@ -585,7 +584,7 @@
                 res = await AdminApi.feedback(params);
                 state.rows = res.feedbacks;
             }
-            if (tab !== state.tab || kind !== state.kind || page !== state.page) return;   // 已切换，丢弃过期结果
+            if (tab !== state.tab || page !== state.page) return;   // 已切换，丢弃过期结果
             state.total = res.total;
             renderRows();
         } catch (err) {
@@ -629,6 +628,12 @@
         }
     }
 
+    function modalTitle() {
+        if (isSuggestionView()) return '用户意见详情';
+        if (state.tab === 'feedback') return '反馈详情';
+        return '问答详情';
+    }
+
     $('detailRows').addEventListener('click', function (e) {
         var delBtn = e.target.closest('[data-del]');
         if (delBtn) {
@@ -639,6 +644,7 @@
         if (!btn) return;
         var r = state.rows[+btn.dataset.idx];
         if (!r) return;
+        $('detailModalTitle').textContent = modalTitle();
         if (isSuggestionView()) {
             var sugHtml =
                 '<div class="field"><label>时间 / 用户 / 来源</label><div>' + esc(r.created_at || '-') + ' · ' + userCell(r) + ' · ' +
@@ -708,12 +714,6 @@
         loadDetail();
     });
 
-    $('fKind').addEventListener('change', function () {
-        state.kind = $('fKind').value;
-        state.page = 1;
-        syncFilterVisibility();
-        loadDetail();
-    });
     $('fStatus').addEventListener('change', function () { state.page = 1; loadDetail(); });
     $('fType').addEventListener('change', function () { state.page = 1; loadDetail(); });
 
@@ -731,5 +731,6 @@
         loadDetail();
     }
 
+    syncFilterVisibility();
     loadAll();
 })();

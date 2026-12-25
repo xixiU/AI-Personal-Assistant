@@ -232,6 +232,7 @@
                     <div class="tabs" id="detailTabs">
                         <button type="button" data-tab="history" class="active">问答历史</button>
                         <button type="button" data-tab="feedback">反馈记录</button>
+                        <button type="button" data-tab="suggestion">用户意见</button>
                     </div>
                     <div class="toolbar">
                         <select class="select" id="fUserId">
@@ -244,10 +245,6 @@
                             <option value="web">Web</option>
                             <option value="feishu">飞书</option>
                             <option value="wechat">微信</option>
-                        </select>
-                        <select class="select" id="fKind" hidden>
-                            <option value="feedback">消息反馈</option>
-                            <option value="suggestion">用户意见</option>
                         </select>
                         <select class="select" id="fType" hidden>
                             <option value="">全部反馈</option>
@@ -284,7 +281,7 @@
     <!-- 详情弹窗 -->
     <div class="modal-mask" id="detailModal" hidden>
         <div class="modal wide">
-            <div class="modal-head"><h3>问答详情</h3><button class="modal-close" data-close type="button">&times;</button></div>
+            <div class="modal-head"><h3 id="detailModalTitle">问答详情</h3><button class="modal-close" data-close type="button">&times;</button></div>
             <div class="modal-body" id="detailBody"></div>
         </div>
     </div>
