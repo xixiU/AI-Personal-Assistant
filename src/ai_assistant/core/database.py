@@ -206,6 +206,10 @@ class DatabaseManager:
                     self._create_index_if_not_exists(session, "feedback", "idx_feedback_user_id", ["user_id"])
                     self._create_index_if_not_exists(session, "feedback", "idx_feedback_session_timestamp", ["session_id", "timestamp"])
 
+                # 4. 修复 feedback_invitations 表（删除废弃的 period_key 列）
+                if self.engine.dialect.has_table(self.engine.connect(), "feedback_invitations"):
+                    self._repair_feedback_invitations_table(session)
+
                 logger.info("已有表修复完成（索引和列补建）")
 
         except Exception as e:
@@ -328,6 +332,113 @@ class DatabaseManager:
 
         except Exception as e:
             logger.error(f"创建索引失败 {index_name}: {e}")
+
+    def _repair_feedback_invitations_table(self, session):
+        """
+        修复 feedback_invitations 表结构
+
+        旧版本表包含 period_key 列（NOT NULL）及唯一索引
+        uq_feedback_invitation_user_period，模型已删除该字段，
+        需要删除该列以避免插入时触发 NOT NULL 约束失败。
+
+        - SQLite 不支持 ALTER TABLE DROP COLUMN，采用重建表方式
+        - MySQL / PostgreSQL 直接删除索引和列
+        """
+        table_name = "feedback_invitations"
+        column_name = "period_key"
+        legacy_index = "uq_feedback_invitation_user_period"
+
+        try:
+            if self.db_type == "sqlite":
+                # 检查 period_key 列是否存在
+                result = session.execute(text(f"PRAGMA table_info({table_name})"))
+                columns = [row[1] for row in result]
+
+                if column_name not in columns:
+                    # 已是新表结构，仅确保索引存在
+                    self._create_index_if_not_exists(
+                        session, table_name, "ix_feedback_invitations_user_id", ["user_id"]
+                    )
+                    return
+
+                # 重建表：重命名旧表 -> 创建新表 -> 复制数据 -> 删除旧表
+                # 旧表上的索引（含 uq_feedback_invitation_user_period）会随旧表一起删除，
+                # 无需单独 DROP INDEX（避免同连接上 PRAGMA 游标未关闭导致的 table is locked）
+                # 先清理上次中断可能残留的 _old 表，保证可重复执行
+                session.execute(text(f'DROP TABLE IF EXISTS "{table_name}_old"'))
+                session.execute(text(f'ALTER TABLE "{table_name}" RENAME TO "{table_name}_old"'))
+                session.execute(text(f'''
+                    CREATE TABLE "{table_name}" (
+                        invitation_id VARCHAR(64) NOT NULL,
+                        user_id VARCHAR(128) NOT NULL,
+                        invited_at DATETIME NOT NULL,
+                        PRIMARY KEY (invitation_id)
+                    )
+                '''))
+                session.execute(text(f'''
+                    INSERT INTO "{table_name}" (invitation_id, user_id, invited_at)
+                    SELECT invitation_id, user_id, invited_at FROM "{table_name}_old"
+                '''))
+                session.execute(text(f'DROP TABLE "{table_name}_old"'))
+                session.commit()
+                logger.info(f"已重建 {table_name} 表，删除废弃的 {column_name} 列")
+
+                # 补建 user_id 索引
+                self._create_index_if_not_exists(
+                    session, table_name, "ix_feedback_invitations_user_id", ["user_id"]
+                )
+
+            elif self.db_type == "mysql":
+                query = """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = DATABASE()
+                      AND table_name = :table_name
+                      AND column_name = :column_name
+                """
+                if session.execute(
+                    text(query), {"table_name": table_name, "column_name": column_name}
+                ).fetchone():
+                    # 索引可能已被清理，存在时才删除
+                    idx_query = """
+                        SELECT index_name
+                        FROM information_schema.statistics
+                        WHERE table_schema = DATABASE()
+                          AND table_name = :table_name
+                          AND index_name = :index_name
+                    """
+                    if session.execute(
+                        text(idx_query), {"table_name": table_name, "index_name": legacy_index}
+                    ).fetchone():
+                        session.execute(text(f'DROP INDEX "{legacy_index}" ON "{table_name}"'))
+                    session.execute(text(f'ALTER TABLE "{table_name}" DROP COLUMN "{column_name}"'))
+                    session.commit()
+                    logger.info(f"已删除 {table_name}.{column_name} 列及索引 {legacy_index}")
+                self._create_index_if_not_exists(
+                    session, table_name, "ix_feedback_invitations_user_id", ["user_id"]
+                )
+
+            elif self.db_type == "postgresql":
+                query = """
+                    SELECT column_name
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = :table_name
+                      AND column_name = :column_name
+                """
+                if session.execute(
+                    text(query), {"table_name": table_name, "column_name": column_name}
+                ).fetchone():
+                    session.execute(text(f'DROP INDEX IF EXISTS "{legacy_index}"'))
+                    session.execute(text(f'ALTER TABLE "{table_name}" DROP COLUMN "{column_name}"'))
+                    session.commit()
+                    logger.info(f"已删除 {table_name}.{column_name} 列及索引 {legacy_index}")
+                self._create_index_if_not_exists(
+                    session, table_name, "ix_feedback_invitations_user_id", ["user_id"]
+                )
+
+        except Exception as e:
+            logger.error(f"修复 {table_name} 表结构失败: {e}")
 
     def close(self):
         """关闭数据库连接"""
