@@ -2192,7 +2192,18 @@ class FeishuBotAdapter(IMAdapter):
                     f"📝 用户建议提交已受理（异步）: user={user_id}, "
                     f"source={source}, content_len={len(suggestion_text)}"
                 )
-                return {"toast": {"type": "success", "content": "✅ 感谢您的反馈，我们已收到！"}}
+
+                # 返回更新后的卡片（显示"已收到反馈"状态，替换原表单卡片）+ toast 提示
+                import json
+                received_payload = self._build_feedback_received_card(content=suggestion_text)
+                received_card_data = json.loads(received_payload["content"])
+                return {
+                    "toast": {"type": "success", "content": "✅ 感谢您的反馈，我们已收到！"},
+                    "card": {
+                        "type": "raw",
+                        "data": received_card_data,
+                    },
+                }
 
             # 通过飞书通讯录 API 获取反馈人昵称（无权限/失败时返回空串，不影响反馈保存）
             user_name = self.get_user_name(user_id)
@@ -2764,9 +2775,9 @@ class FeishuBotAdapter(IMAdapter):
             "elements": [
                 {
                     "tag": "markdown",
-                    "content": "感谢您使用 AI 助手！\n\n"
+                    "content": "感谢您使用 智慧法庭 AI 助手！\n\n"
                                "您对功能、回答质量或使用体验有任何意见或建议，欢迎告诉我们。\n"
-                               "您的反馈将帮助我们把助手做得更好。",
+                               "您的反馈将帮助我们把功能做得更好。",
                 },
                 {
                     "tag": "form",
@@ -2797,6 +2808,57 @@ class FeishuBotAdapter(IMAdapter):
                             },
                         },
                     ],
+                },
+            ],
+        }
+        return {
+            "msg_type": "interactive",
+            "content": json.dumps(card, ensure_ascii=False),
+        }
+
+    def _build_feedback_received_card(self, content: str) -> dict:
+        """
+        构建"已收到反馈"的确认卡片（用于反馈提交成功后更新原卡片）
+
+        卡片结构（1.0 格式）：
+        - 标题：📝 已收到反馈
+        - markdown 显示用户提交的反馈内容
+        - markdown 显示感谢语
+        - 不含输入框和按钮（表示已完成提交）
+
+        Args:
+            content: 用户提交的反馈内容
+
+        Returns:
+            卡片消息 payload（{"msg_type": "interactive", "content": "..."}），
+            可用于卡片交互响应的 card.data 部分
+        """
+        # 截断过长的内容（防止卡片过大）
+        display_content = content[:500] + "..." if len(content) > 500 else content
+
+        card = {
+            "config": {
+                "wide_screen_mode": True,
+                "update_multi": True,
+            },
+            "header": {
+                "template": "green",
+                "title": {
+                    "tag": "plain_text",
+                    "content": "📝 已收到反馈",
+                },
+            },
+            "elements": [
+                {
+                    "tag": "markdown",
+                    "content": f"**您的反馈内容：**\n{display_content}",
+                },
+                {
+                    "tag": "hr",
+                },
+                {
+                    "tag": "markdown",
+                    "content": "✅ 感谢您的宝贵意见！我们会认真查看并持续改进。",
                 },
             ],
         }

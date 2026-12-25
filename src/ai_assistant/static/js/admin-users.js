@@ -81,6 +81,7 @@
             '<td class="actions">' +
                 '<button class="btn-link" data-act="edit">编辑</button>' +
                 '<button class="btn-link" data-act="reset">重置密码</button>' +
+                '<button class="btn-link" data-act="history">查看历史</button>' +
                 inviteBtn +
                 toggle +
             '</td></tr>';
@@ -298,6 +299,187 @@
         load();
     });
 
+    // ---------- 历史查看 ----------
+    var SOURCE_TEXT = { web: 'Web', feishu: '飞书', wechat: '微信' };
+    var HISTORY_PAGE_SIZE = 20;
+    var HEADS = {
+        history: ['时间', '用户', '来源', '问题', '回答', '反馈', ''],
+        feedback: ['时间', '用户', '来源', '类型', '问题', '反馈内容', '']
+    };
+    var historyState = { userId: null, userName: '', tab: 'history', page: 1, total: 0, rows: [] };
+
+    function openHistory(user) {
+        if (!user) return;
+        historyState.userId = user.user_id;
+        historyState.userName = user.display_name || user.username;
+        historyState.tab = 'history';
+        historyState.page = 1;
+        $('historyUserName').textContent = historyState.userName;
+        $('hStartDate').value = '';
+        $('hEndDate').value = '';
+        $('hSource').value = '';
+        $('hType').value = '';
+        syncHistoryFilters();
+        openModal('historyModal');
+        loadHistoryDetail();
+    }
+
+    function syncHistoryFilters() {
+        var onFeedback = historyState.tab === 'feedback';
+        $('hType').hidden = !onFeedback;
+    }
+
+    function renderHistoryHead() {
+        var heads = HEADS[historyState.tab];
+        $('historyHead').innerHTML = '<tr>' + heads.map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr>';
+    }
+
+    function userCell(r) { return App.escape(r.user_name || r.user_id || '（未关联账号）'); }
+
+    function feedbackBadge(t) {
+        if (t === 'like') return '<span class="badge green">点赞</span>';
+        if (t === 'dislike') return '<span class="badge red">点踩</span>';
+        return '<span class="badge">无</span>';
+    }
+
+    function renderHistoryRows() {
+        var cols = HEADS[historyState.tab].length;
+        if (!historyState.rows.length) {
+            $('historyRows').innerHTML = '<tr><td colspan="' + cols + '" class="empty">暂无数据</td></tr>';
+            return;
+        }
+        $('historyRows').innerHTML = historyState.rows.map(function (r, i) {
+            var cells;
+            if (historyState.tab === 'history') {
+                cells = [
+                    App.escape(r.timestamp || r.created_at),
+                    userCell(r),
+                    App.escape(SOURCE_TEXT[r.source] || r.source),
+                    '<div class="clip">' + App.escape(r.query) + '</div>',
+                    '<div class="clip">' + App.escape(r.answer) + '</div>',
+                    feedbackBadge(r.feedback_type)
+                ];
+            } else {
+                var like = r.feedback_type === 'like';
+                cells = [
+                    App.escape(r.timestamp || r.created_at),
+                    userCell(r),
+                    App.escape(SOURCE_TEXT[r.source] || r.source),
+                    like ? '<span class="badge green">点赞</span>' : '<span class="badge red">点踩</span>',
+                    '<div class="clip">' + App.escape(r.query) + '</div>',
+                    '<div class="clip">' + App.escape(r.feedback_text || '-') + '</div>'
+                ];
+            }
+            cells.push('<button class="btn-link" type="button" data-idx="' + i + '">详情</button>');
+            return '<tr>' + cells.map(function (c) { return '<td>' + c + '</td>'; }).join('') + '</tr>';
+        }).join('');
+    }
+
+    function renderHistoryPager() {
+        var pages = Math.max(1, Math.ceil(historyState.total / HISTORY_PAGE_SIZE));
+        $('hPagerInfo').textContent = '共 ' + historyState.total + ' 条，第 ' + historyState.page + ' / ' + pages + ' 页';
+        $('hPrevBtn').disabled = historyState.page <= 1;
+        $('hNextBtn').disabled = historyState.page >= pages;
+    }
+
+    async function loadHistoryDetail() {
+        renderHistoryHead();
+        var cols = HEADS[historyState.tab].length;
+        $('historyRows').innerHTML = '<tr><td colspan="' + cols + '" class="empty">加载中…</td></tr>';
+
+        var params = {
+            page: historyState.page,
+            page_size: HISTORY_PAGE_SIZE,
+            user_id: historyState.userId,
+            source: $('hSource').value
+        };
+
+        var startDate = $('hStartDate').value;
+        var endDate = $('hEndDate').value;
+        if (startDate) params.start_time = startDate;
+        if (endDate) params.end_time = endDate;
+
+        var tab = historyState.tab, page = historyState.page;
+        try {
+            var res;
+            if (historyState.tab === 'history') {
+                res = await AdminApi.chatHistory(params);
+                historyState.rows = res.records;
+            } else {
+                params.feedback_type = $('hType').value;
+                res = await AdminApi.feedback(params);
+                historyState.rows = res.feedbacks;
+            }
+            if (tab !== historyState.tab || page !== historyState.page) return;
+            historyState.total = res.total;
+            renderHistoryRows();
+        } catch (err) {
+            if (err.status === 401) return;
+            historyState.rows = [];
+            historyState.total = 0;
+            $('historyRows').innerHTML = '<tr><td colspan="' + cols + '" class="empty">加载失败：' + App.escape(err.message) + '</td></tr>';
+        }
+        renderHistoryPager();
+    }
+
+    $('historyTabs').addEventListener('click', function (e) {
+        var b = e.target.closest('[data-tab]');
+        if (!b) return;
+        $('historyTabs').querySelectorAll('button').forEach(function (x) { x.classList.toggle('active', x === b); });
+        historyState.tab = b.dataset.tab;
+        historyState.page = 1;
+        syncHistoryFilters();
+        loadHistoryDetail();
+    });
+
+    $('hType').addEventListener('change', function () { historyState.page = 1; loadHistoryDetail(); });
+    $('hSearch').addEventListener('click', function () { historyState.page = 1; loadHistoryDetail(); });
+    $('hPrevBtn').addEventListener('click', function () { if (historyState.page > 1) { historyState.page--; loadHistoryDetail(); } });
+    $('hNextBtn').addEventListener('click', function () { historyState.page++; loadHistoryDetail(); });
+
+    $('historyRows').addEventListener('click', function (e) {
+        var btn = e.target.closest('[data-idx]');
+        if (!btn) return;
+        var r = historyState.rows[+btn.dataset.idx];
+        if (!r) return;
+
+        var html =
+            '<div class="field"><label>时间 / 用户 / 来源</label><div>' + App.escape(r.timestamp || r.created_at) + ' · ' + userCell(r) + ' · ' +
+            App.escape(SOURCE_TEXT[r.source] || r.source) + (r.mode ? ' · 模式 ' + App.escape(r.mode) : '') + '</div></div>' +
+            '<div class="field"><label>会话 ID</label><div style="font-family:var(--mono);font-size:12px">' + App.escape(r.session_id) + '</div></div>' +
+            '<div class="field"><label>问题</label><div class="pre-block">' + App.escape(r.query) + '</div></div>' +
+            '<div class="field"><label>回答</label><div class="pre-block">' + App.escape(r.answer) + '</div></div>' +
+            (r.latency_ms != null ? '<div class="field"><label>耗时</label><div>' + App.escape(r.latency_ms) + ' ms</div></div>' : '');
+
+        var meta = r.metadata || {};
+        var docs = Array.isArray(meta.retrieved_docs) ? meta.retrieved_docs : [];
+        if (docs.length > 0) {
+            var docHtml = '<div class="field"><label>关联文档（' + docs.length + ' 篇）</label><div>';
+            docs.forEach(function (doc) {
+                var title = App.escape(doc.title || doc.token || '（无标题）');
+                var link = (doc.url && /^https?:\/\//i.test(doc.url))
+                    ? '<a href="' + App.escape(doc.url) + '" target="_blank" rel="noopener" style="color:#2563eb;text-decoration:none">' + title + '</a>'
+                    : title;
+                var score = (typeof doc.score === 'number') ? ' <span class="badge">score ' + doc.score.toFixed(3) + '</span>' : '';
+                docHtml += '<div style="margin-bottom:8px">📄 ' + link + score + '</div>';
+            });
+            docHtml += '</div></div>';
+            html += docHtml;
+        } else if (meta.doc_count && meta.doc_count > 0) {
+            html += '<div class="field"><label>关联文档</label><div>使用了 ' + App.escape(meta.doc_count) + ' 篇文档（该记录未采集文档明细）</div></div>';
+        }
+
+        if (historyState.tab === 'feedback') {
+            html += '<div class="field"><label>反馈</label><div class="pre-block">' +
+                (r.feedback_type === 'like' ? '👍 点赞' : '👎 点踩') +
+                (r.feedback_text ? '\n' + App.escape(r.feedback_text) : '') + '</div></div>';
+        }
+
+        $('historyDetailBody').innerHTML = html;
+        $('historyDetailModal').hidden = false;
+    });
+
+    // ---------- 行内操作增加历史查看 ----------
     $('userRows').addEventListener('click', async function (e) {
         var btn = e.target.closest('[data-act]');
         if (!btn) return;
@@ -307,7 +489,9 @@
 
         var act = btn.dataset.act;
         if (act === 'check') return;
-        if (act === 'edit') {
+        if (act === 'history') {
+            openHistory(user);
+        } else if (act === 'edit') {
             openUserForm(user);
         } else if (act === 'reset') {
             resetting = user;

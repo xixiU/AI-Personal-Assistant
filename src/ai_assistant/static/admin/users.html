@@ -151,6 +151,61 @@
         </div>
     </div>
 
+    <!-- 查看历史弹窗 -->
+    <div class="modal-mask" id="historyModal" hidden>
+        <div class="modal wide" style="max-width: 1000px;">
+            <div class="modal-head">
+                <h3>用户历史 - <span id="historyUserName"></span></h3>
+                <button class="modal-close" data-close type="button">&times;</button>
+            </div>
+            <div class="modal-body" style="padding: 0;">
+                <div style="padding: 16px 20px; border-bottom: 1px solid var(--border);">
+                    <div class="tabs" id="historyTabs">
+                        <button type="button" data-tab="history" class="active">问答历史</button>
+                        <button type="button" data-tab="feedback">反馈记录</button>
+                    </div>
+                    <div class="toolbar" style="margin-top: 12px;">
+                        <input type="date" class="input" id="hStartDate" placeholder="开始时间">
+                        <input type="date" class="input" id="hEndDate" placeholder="结束时间">
+                        <select class="select" id="hSource">
+                            <option value="">全部来源</option>
+                            <option value="web">Web</option>
+                            <option value="feishu">飞书</option>
+                            <option value="wechat">微信</option>
+                        </select>
+                        <select class="select" id="hType" hidden>
+                            <option value="">全部反馈</option>
+                            <option value="like">点赞</option>
+                            <option value="dislike">点踩</option>
+                        </select>
+                        <button class="btn btn-ghost" id="hSearch" type="button">查询</button>
+                    </div>
+                </div>
+                <div class="table-wrap">
+                    <table class="table qa-table">
+                        <thead id="historyHead"></thead>
+                        <tbody id="historyRows"><tr><td class="empty">加载中…</td></tr></tbody>
+                    </table>
+                </div>
+                <div class="pager">
+                    <span id="hPagerInfo"></span>
+                    <div class="btns">
+                        <button class="btn btn-ghost btn-sm" id="hPrevBtn" type="button">上一页</button>
+                        <button class="btn btn-ghost btn-sm" id="hNextBtn" type="button">下一页</button>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- 历史详情弹窗 -->
+    <div class="modal-mask" id="historyDetailModal" hidden>
+        <div class="modal wide">
+            <div class="modal-head"><h3>详情</h3><button class="modal-close" data-close type="button">&times;</button></div>
+            <div class="modal-body" id="historyDetailBody"></div>
+        </div>
+    </div>
+
     <script src="/static/js/api.js"></script>
     <script src="/static/js/admin-api.js"></script>
     <script src="/static/js/admin-users.js"></script>

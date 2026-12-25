@@ -192,7 +192,7 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .users-table th:nth-child(7), .users-table td:nth-child(7) { width: 160px; white-space: nowrap; } /* 创建时间 */
 .users-table th:nth-child(8), .users-table td:nth-child(8) { width: 160px; white-space: nowrap; } /* 最近登录 */
 .users-table th:nth-child(9), .users-table td:nth-child(9) { width: 90px; white-space: nowrap; } /* 提问数 */
-.users-table th:nth-child(10), .users-table td:nth-child(10) { width: 240px; white-space: nowrap; } /* 操作 */
+.users-table th:nth-child(10), .users-table td:nth-child(10) { width: 320px; white-space: nowrap; } /* 操作 */
 .users-table th.sortable { cursor: pointer; user-select: none; }
 .users-table th.sortable:hover { color: var(--primary); }
 .users-table th.sortable .sort-icon { font-size: 10px; color: var(--text-3); margin-left: 2px; }

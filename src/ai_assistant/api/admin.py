@@ -180,7 +180,9 @@ def list_users():
 
             filtered_users = []
             for user in all_users:
-                count = interaction_counts.get(user.get('user_id'), 0)
+                # chat_history.user_id 存储：飞书用户是 open_id，web 用户是 UUID
+                # 同一个 users 记录可能同时有飞书和 web 提问，需要累加两者
+                count = interaction_counts.get(user.get('feishu_open_id'), 0) + interaction_counts.get(user.get('user_id'), 0)
                 user['interaction_count'] = count
                 if count >= min_interactions:
                     filtered_users.append(user)
@@ -207,8 +209,11 @@ def list_users():
             )
 
             # 为每个用户附加提问数
+            # chat_history.user_id 存储：飞书用户是 open_id，web 用户是 UUID
+            # 同一个 users 记录可能同时有飞书和 web 提问，需要累加两者
             for user in users:
-                user['interaction_count'] = interaction_counts.get(user.get('user_id'), 0)
+                count = interaction_counts.get(user.get('feishu_open_id'), 0) + interaction_counts.get(user.get('user_id'), 0)
+                user['interaction_count'] = count
 
         logger.info(
             f"查询用户列表: page={page}, page_size={page_size}, keyword={keyword}, "
