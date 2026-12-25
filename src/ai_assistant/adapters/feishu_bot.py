@@ -2395,28 +2395,44 @@ class FeishuBotAdapter(IMAdapter):
                 logger.info(f"✅ Dislike feedback with text saved: {feedback_id}, "
                             f"text_len={len(feedback_text)}")
 
-                # 立即返回简洁提示卡片，避免飞书回调超时（3秒限制）
-                # 后台生成完成后会新发一条消息，不更新当前消息
                 from ai_assistant.utils.feishu_message import FeishuMessageBuilder
 
-                # 构建简洁提示卡片（替换反馈表单）
-                progress_payload = FeishuMessageBuilder.progress_card(
-                    stage_text="已收到您的反馈，正在根据反馈重新生成更准确的答案...",
-                    title="🤖 AI 助手回复",
-                    status="⏳ 重新生成中"
-                )
+                # 恢复原消息卡片（追加反馈信息）：
+                # 表单卡片替换了原回复卡片，这里返回带反馈信息的原卡片，飞书会用它替换表单卡片。
+                # 若查询失败则降级返回 toast，保证用户仍有反馈。
+                updated_card = None
+                if self.chat_history_manager:
+                    try:
+                        history_record = self.chat_history_manager.get_record_by_id(record_id)
+                        # 确保是有效的字典（不是 None 或 MagicMock）
+                        if history_record and isinstance(history_record, dict) and "answer" in history_record:
+                            feedbacks = feedback_mgr.get_feedbacks_by_record_id(record_id)
+                            metadata = history_record.get("metadata") or {}
+                            latency_ms = history_record.get("latency_ms", 0)
+                            elapsed_time = latency_ms / 1000.0 if latency_ms else None
+                            updated_card_payload = FeishuMessageBuilder.ai_reply_card(
+                                reply_text=history_record.get("answer", ""),
+                                message_id="placeholder",
+                                elapsed_time=elapsed_time,
+                                tool_rounds=metadata.get("tool_rounds"),
+                                doc_count=metadata.get("doc_count"),
+                                mode=metadata.get("mode"),
+                                feedbacks=feedbacks,
+                                **self._resolve_ticket_button_args(record_id),
+                            )
+                            import json
+                            card_data = json.loads(updated_card_payload["content"])
+                            updated_card = {
+                                "card": {
+                                    "type": "raw",
+                                    "data": card_data
+                                }
+                            }
+                    except Exception as e:
+                        logger.warning(f"构建带反馈信息的原消息卡片失败，降级返回 toast: {e}")
+                        updated_card = None
 
-                # 转换为卡片交互响应格式（1.0 结构，与触发卡片一致）
-                import json
-                card_data = json.loads(progress_payload["content"])
-                progress_card = {
-                    "card": {
-                        "type": "raw",
-                        "data": card_data
-                    }
-                }
-
-                # 启动后台线程重新生成答案（新发消息，不更新原消息）
+                # 启动后台线程重新生成答案（新发进度卡片，不更新原消息）
                 import threading
                 thread = threading.Thread(
                     target=self._async_regenerate_answer,
@@ -2430,8 +2446,17 @@ class FeishuBotAdapter(IMAdapter):
                     f"chat_id={chat_id}"
                 )
 
-                # 返回简洁提示卡片
-                return progress_card
+                # 返回带反馈信息的原消息卡片（替换反馈表单），或降级返回 toast
+                if updated_card:
+                    return updated_card
+                else:
+                    # 降级：无法恢复原消息卡片时，只返回 toast 提示
+                    return {
+                        "toast": {
+                            "type": "success",
+                            "content": "✅ 已收到反馈，正在重新生成答案..."
+                        }
+                    }
 
             # ===== 分支 4: 首次点赞 / 点踩 =====
             if not feedback_type or not message_id:
@@ -2549,41 +2574,11 @@ class FeishuBotAdapter(IMAdapter):
                 return updated_card
 
             # ===== 分支 3: 点踩 =====
-            # 点踩后原始回复卡片保持不变（不返回 card，避免飞书用回调卡片替换原卡片），
-            # 仅记录反馈并在后台重新生成答案，新答案作为新消息发送到会话中。
+            # 首次点踩：返回表单卡片，引导用户填写文字反馈；
+            # record_id 塞进表单按钮 value，提交时带回来（submit_dislike_feedback）。
             elif feedback_type == "dislike":
-                feedback_id = feedback_mgr.save_feedback(
-                    record_id=record_id,
-                    session_id=chat_id,
-                    source="feishu",
-                    feedback_type="dislike",
-                    feedback_text="",  # 点踩时直接重新生成，不收集文字反馈
-                    user_name=user_name,
-                    user_id=user_id,
-                )
-                logger.info(f"✅ Dislike feedback saved: {feedback_id}")
-
-                # 后台线程重新生成答案（新发消息，不更新原卡片）
-                import threading
-                thread = threading.Thread(
-                    target=self._async_regenerate_answer,
-                    args=(record_id, "", user_id, user_name, chat_id),
-                )
-                thread.daemon = True
-                thread.start()
-
-                logger.info(
-                    f"🔄 重新生成任务已启动（异步）: record_id={record_id}, "
-                    f"chat_id={chat_id}"
-                )
-
-                # 只返回 toast：不携带 card，原始回复卡片内容保持不变
-                return {
-                    "toast": {
-                        "type": "info",
-                        "content": "✅ 已收到反馈，正在重新生成答案..."
-                    }
-                }
+                logger.info(f"📝 Returning dislike feedback form for record_id={record_id}")
+                return self._build_dislike_feedback_form(record_id)
 
             return {}
 

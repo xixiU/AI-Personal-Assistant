@@ -116,6 +116,9 @@ class FeedbackManager:
         """
         查询指定 session 的负反馈记录（用于 Prompt 注入）
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级查询历史 JSONL 文件。
+
         Args:
             session_id: 会话 ID
             limit: 返回记录数上限（默认 3 条，按时间倒序）
@@ -131,6 +134,25 @@ class FeedbackManager:
             logger.warning("session_id 为空，返回空列表")
             return []
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.feedback_db import FeedbackDB, FeedbackType
+                with self.db_manager.get_session() as session:
+                    db_records = session.query(FeedbackDB).filter(
+                        FeedbackDB.session_id == session_id,
+                        FeedbackDB.feedback_type == FeedbackType.DISLIKE,
+                    ).order_by(FeedbackDB.timestamp.desc()).limit(limit).all()
+                    if db_records:
+                        result = [r.to_dict() for r in db_records]
+                        logger.debug(
+                            f"数据库查询 session={session_id} 的负反馈: 找到 {len(result)} 条记录"
+                        )
+                        return result
+            except Exception as e:
+                logger.warning(f"数据库查询负反馈失败，降级读取 JSONL: session_id={session_id}, error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         feedbacks = []
 
         # 遍历最近几天的反馈文件（从今天往前找，最多查 7 天）
@@ -178,6 +200,9 @@ class FeedbackManager:
         """
         查询指定日期范围内的所有反馈记录（用于统计分析）
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级查询历史 JSONL 文件。
+
         Args:
             start_date: 开始日期（格式 "YYYY-MM-DD"），默认为 7 天前
             end_date: 结束日期（格式 "YYYY-MM-DD"），默认为今天
@@ -191,6 +216,29 @@ class FeedbackManager:
             start_dt = datetime.now() - timedelta(days=7)
             start_date = start_dt.strftime("%Y-%m-%d")
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.feedback_db import FeedbackDB
+                start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+                end_dt = datetime.strptime(end_date, "%Y-%m-%d").replace(
+                    hour=23, minute=59, second=59, microsecond=999999
+                )
+                with self.db_manager.get_session() as session:
+                    db_records = session.query(FeedbackDB).filter(
+                        FeedbackDB.timestamp >= start_dt,
+                        FeedbackDB.timestamp <= end_dt,
+                    ).order_by(FeedbackDB.timestamp.asc()).all()
+                    if db_records:
+                        result = [r.to_dict() for r in db_records]
+                        logger.debug(
+                            f"数据库查询日期范围 {start_date} ~ {end_date}: 共 {len(result)} 条记录"
+                        )
+                        return result
+            except Exception as e:
+                logger.warning(f"数据库查询反馈失败，降级读取 JSONL: error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         feedbacks = []
         start = datetime.strptime(start_date, "%Y-%m-%d")
         end = datetime.strptime(end_date, "%Y-%m-%d")
@@ -220,6 +268,9 @@ class FeedbackManager:
         """
         查询指定 record_id 的所有反馈记录（用于飞书卡片展示）
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级查询历史 JSONL 文件。
+
         Args:
             record_id: 对话历史记录主键
 
@@ -237,6 +288,24 @@ class FeedbackManager:
             logger.warning("record_id 为空，返回空列表")
             return []
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.feedback_db import FeedbackDB
+                with self.db_manager.get_session() as session:
+                    db_records = session.query(FeedbackDB).filter(
+                        FeedbackDB.record_id == record_id
+                    ).order_by(FeedbackDB.timestamp.asc()).all()
+                    if db_records:
+                        feedbacks = [r.to_dict() for r in db_records]
+                        logger.debug(
+                            f"数据库查询 record_id={record_id} 的反馈: 找到 {len(feedbacks)} 条记录"
+                        )
+                        return feedbacks
+            except Exception as e:
+                logger.warning(f"数据库查询反馈失败，降级读取 JSONL: record_id={record_id}, error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         feedbacks = []
 
         # 遍历最近几天的反馈文件（从今天往前找，最多查 7 天）

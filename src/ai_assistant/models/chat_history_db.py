@@ -90,7 +90,7 @@ class ChatHistoryDB(Base):
         )
 
     def to_dict(self) -> dict:
-        """转换为字典"""
+        """转换为字典（兼容 JSONL 格式，metadata 字段名与代码期望一致）"""
         return {
             "record_id": self.record_id,
             "timestamp": self.timestamp.strftime("%Y-%m-%d %H:%M:%S") if self.timestamp else None,
@@ -104,7 +104,7 @@ class ChatHistoryDB(Base):
             "context_key": self.context_key,
             "chain_info": self.chain_info,
             "message_id": self.message_id,
-            "extra_data": self.extra_data,  # 映射：Python属性extra_data，DB列metadata
+            "metadata": self.extra_data,  # 返回时使用 metadata 字段名，与 JSONL 格式和代码期望保持一致
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S") if self.created_at else None,
         }
 

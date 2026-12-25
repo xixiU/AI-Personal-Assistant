@@ -121,12 +121,32 @@ class ChatHistoryManager:
         """
         根据 record_id 查询对话记录
 
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级查询历史 JSONL 文件。
+
         Args:
             record_id: 记录唯一标识
 
         Returns:
             找到的记录字典，未找到返回 None
         """
+        if not record_id:
+            return None
+
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                with self.db_manager.get_session() as session:
+                    db_record = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.record_id == record_id
+                    ).first()
+                    if db_record:
+                        return db_record.to_dict()
+            except Exception as e:
+                logger.warning(f"数据库查询记录失败，降级读取 JSONL: record_id={record_id}, error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         with self._lock:
             # 从今天往前遍历最多 7 天
             for days_ago in range(7):
@@ -256,9 +276,8 @@ class ChatHistoryManager:
         """
         根据 session_id、query 和 source 查找 record_id（用于缓存未命中时的反馈容错）
 
-        从 JSONL 文件倒序读取（最新消息优先），返回第一个匹配的 record_id。
-        用于飞书反馈按钮场景：缓存未命中时通过 API 获取消息原文，提取 query 后
-        从持久化历史查找对应的 record_id。
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级从 JSONL 文件倒序读取（最新消息优先）。
 
         Args:
             session_id: 会话 ID（飞书群 chat_id）
@@ -277,6 +296,29 @@ class ChatHistoryManager:
         if not query_normalized:
             return None
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                from datetime import timedelta as _td
+                cutoff = datetime.now() - _td(days=days)
+                with self.db_manager.get_session() as session:
+                    # 先精确匹配（strip 后相等），数据库用 trim 比较
+                    db_record = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.session_id == session_id,
+                        ChatHistoryDB.source == source,
+                        ChatHistoryDB.query == query_normalized,
+                        ChatHistoryDB.timestamp >= cutoff,
+                    ).order_by(ChatHistoryDB.timestamp.desc()).first()
+                    if db_record:
+                        logger.info(
+                            f"✅ 数据库查找到 record_id={db_record.record_id} (query 匹配)"
+                        )
+                        return db_record.record_id
+            except Exception as e:
+                logger.warning(f"数据库按 query 查询失败，降级读取 JSONL: error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         scanned = 0
         with self._lock:
             # 从今天往前遍历
@@ -325,9 +367,8 @@ class ChatHistoryManager:
         """
         根据 message_id 精确查找 record_id（飞书反馈按钮专用）
 
-        从 JSONL 文件倒序读取（最新消息优先），返回第一个匹配的 record_id。
-        用于飞书反馈按钮场景：容器重启后缓存丢失，通过 AI 回复的 message_id
-        从持久化历史精确查找对应的 record_id。
+        优先从数据库查询（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级从 JSONL 文件倒序读取（最新消息优先）。
 
         Args:
             message_id: 飞书消息 ID（AI 回复的消息 ID）
@@ -341,6 +382,25 @@ class ChatHistoryManager:
         if not message_id:
             return None
 
+        # 1. 优先从数据库查询（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                with self.db_manager.get_session() as session:
+                    db_record = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.message_id == message_id,
+                        ChatHistoryDB.source == source,
+                    ).order_by(ChatHistoryDB.timestamp.desc()).first()
+                    if db_record:
+                        logger.info(
+                            f"✅ 数据库查找到 record_id={db_record.record_id} "
+                            f"(message_id={message_id})"
+                        )
+                        return db_record.record_id
+            except Exception as e:
+                logger.warning(f"数据库按 message_id 查询失败，降级读取 JSONL: error={e}")
+
+        # 2. 降级：从历史 JSONL 文件读取（兼容历史数据）
         scanned = 0
         with self._lock:
             # 从今天往前遍历
@@ -390,6 +450,9 @@ class ChatHistoryManager:
         用于飞书场景：AI 回复生成并保存历史后，发送消息成功才能拿到 message_id，
         需要追加更新到已保存的历史记录中。
 
+        优先更新数据库（2026-12 版本起数据仅写数据库），
+        数据库未命中或未启用时降级更新历史 JSONL 文件。
+
         Args:
             record_id: 记录唯一标识
             message_id: 飞书消息 ID（AI 回复的 message_id）
@@ -401,6 +464,23 @@ class ChatHistoryManager:
         if not record_id or not message_id:
             return False
 
+        # 1. 优先更新数据库（2026-12 版本起数据仅写数据库）
+        if self.db_manager:
+            try:
+                from ai_assistant.models.chat_history_db import ChatHistoryDB
+                with self.db_manager.get_session() as session:
+                    db_record = session.query(ChatHistoryDB).filter(
+                        ChatHistoryDB.record_id == record_id
+                    ).first()
+                    if db_record:
+                        db_record.message_id = message_id
+                        session.commit()
+                        logger.debug(f"更新数据库 record_id={record_id} 的 message_id={message_id}")
+                        return True
+            except Exception as e:
+                logger.warning(f"数据库更新 message_id 失败，降级更新 JSONL: error={e}")
+
+        # 2. 降级：更新历史 JSONL 文件（兼容历史数据）
         with self._lock:
             # 从今天往前遍历最多 days 天
             for days_ago in range(days):
