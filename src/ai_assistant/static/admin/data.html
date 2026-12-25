@@ -159,10 +159,10 @@
 <body data-scope="admin">
     <div class="layout" id="layout" hidden>
         <aside class="side">
-            <div class="side-brand"><div class="brand-mark">⚙</div>管理后台</div>
+            <div class="side-brand"><div class="brand-mark">⚙</div><span class="side-brand-text">管理后台</span><button type="button" class="side-toggle" id="sideToggle" title="收起侧边栏">◀</button></div>
             <nav class="side-nav side-nav-collapsible" id="sideNav">
                 <div class="nav-group" data-nav-group="data">
-                    <button type="button" class="nav-toggle" id="navData" data-nav-toggle aria-expanded="false">数据统计<span class="nav-caret">▶</span></button>
+                    <button type="button" class="nav-toggle" id="navData" data-nav-toggle aria-expanded="false" title="数据统计"><span class="nav-icon">📊</span><span class="nav-label">数据统计</span><span class="nav-caret">▶</span></button>
                     <div class="nav-sub">
                         <a href="#secOverview" data-section="secOverview" class="active">概览</a>
                         <a href="#detailCard" data-tab="history">问答历史</a>
@@ -172,15 +172,15 @@
                     </div>
                 </div>
                 <div class="nav-group" data-nav-group="users">
-                    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false">用户管理<span class="nav-caret">▶</span></button>
+                    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false" title="用户管理"><span class="nav-icon">👥</span><span class="nav-label">用户管理</span><span class="nav-caret">▶</span></button>
                     <div class="nav-sub">
                         <a id="navUsers" href="#">用户列表</a>
                     </div>
                 </div>
             </nav>
             <div class="side-user">
-                <div><div class="name" id="sideName"></div><div class="role">管理员</div></div>
-                <button class="btn btn-sm" id="logoutBtn" type="button">退出登录</button>
+                <div class="user-info"><div class="name" id="sideName"></div><div class="role">管理员</div></div>
+                <button class="btn btn-sm" id="logoutBtn" type="button" title="退出登录"><span class="nav-icon">⏻</span><span class="nav-label">退出登录</span></button>
             </div>
         </aside>
 
@@ -393,5 +393,6 @@
     <script src="/static/js/echarts.min.js"></script>
     <script src="/static/js/echarts-wordcloud.min.js"></script>
     <script src="/static/js/admin-data.js"></script>
+    <script src="/static/js/side-collapse.js"></script>
 </body>
 </html>

@@ -121,9 +121,37 @@ a { color: var(--primary); text-decoration: none; }
     width: 232px; flex-shrink: 0;
     background: var(--sidebar-bg); color: var(--sidebar-text);
     display: flex; flex-direction: column;
+    transition: width .2s ease;
 }
 .side-brand { display: flex; align-items: center; gap: 10px; padding: 20px; color: #f1f5f9; font-weight: 600; }
-.side-brand .brand-mark { width: 32px; height: 32px; margin: 0; font-size: 16px; border-radius: 8px; }
+.side-brand .brand-mark { width: 32px; height: 32px; margin: 0; font-size: 16px; border-radius: 8px; flex-shrink: 0; }
+.side-brand-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.side-toggle {
+    flex-shrink: 0; width: 26px; height: 26px; padding: 0;
+    display: inline-flex; align-items: center; justify-content: center;
+    border: 1px solid rgba(255, 255, 255, .16); border-radius: 6px;
+    background: transparent; color: var(--sidebar-text);
+    font-size: 11px; line-height: 1; cursor: pointer;
+}
+.side-toggle:hover { background: var(--sidebar-active); color: #fff; }
+.nav-icon { flex-shrink: 0; width: 18px; text-align: center; font-size: 14px; }
+
+/* 侧边栏整体折叠：仅桌面端生效，折叠后只保留图标 */
+@media (min-width: 761px) {
+    .layout.side-collapsed .side { width: 56px; }
+    .layout.side-collapsed .side-brand { justify-content: center; padding: 20px 0; gap: 0; }
+    .layout.side-collapsed .side-brand .brand-mark,
+    .layout.side-collapsed .side-brand-text,
+    .layout.side-collapsed .nav-label,
+    .layout.side-collapsed .nav-caret,
+    .layout.side-collapsed .nav-sub,
+    .layout.side-collapsed .user-info { display: none; }
+    .layout.side-collapsed .nav-toggle,
+    .layout.side-collapsed .side-nav a { justify-content: center; gap: 0; padding: 9px 0; }
+    .layout.side-collapsed .side-user { padding: 16px 8px; }
+    .layout.side-collapsed .side-user .btn { padding: 0; }
+    .layout.side-collapsed .side-user .btn .nav-label { display: none; }
+}
 .side-nav { flex: 1; padding: 8px 12px; }
 .side-nav a {
     display: flex; align-items: center; gap: 10px;
@@ -275,6 +303,7 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     .nav-toggle { white-space: nowrap; }
     .side-user { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .side-user .btn { margin-top: 0; width: auto; }
+    .side-toggle { display: none; } /* 窄屏侧栏横向排列，不做折叠 */
     .content { padding: 20px 16px; }
     .auth-card { padding: 28px 20px 22px; }
 }

@@ -9,14 +9,14 @@
 <body data-scope="admin">
     <div class="layout" id="layout" hidden>
         <aside class="side">
-            <div class="side-brand"><div class="brand-mark">⚙</div>管理后台</div>
+            <div class="side-brand"><div class="brand-mark">⚙</div><span class="side-brand-text">管理后台</span><button type="button" class="side-toggle" id="sideToggle" title="收起侧边栏">◀</button></div>
             <nav class="side-nav">
-                <a id="navData" href="#">数据统计</a>
-                <a id="navUsers" href="#" class="active">用户管理</a>
+                <a id="navData" href="#" title="数据统计"><span class="nav-icon">📊</span><span class="nav-label">数据统计</span></a>
+                <a id="navUsers" href="#" class="active" title="用户管理"><span class="nav-icon">👥</span><span class="nav-label">用户管理</span></a>
             </nav>
             <div class="side-user">
-                <div><div class="name" id="sideName"></div><div class="role">管理员</div></div>
-                <button class="btn btn-sm" id="logoutBtn" type="button">退出登录</button>
+                <div class="user-info"><div class="name" id="sideName"></div><div class="role">管理员</div></div>
+                <button class="btn btn-sm" id="logoutBtn" type="button" title="退出登录"><span class="nav-icon">⏻</span><span class="nav-label">退出登录</span></button>
             </div>
         </aside>
 
@@ -209,5 +209,6 @@
     <script src="/static/js/api.js"></script>
     <script src="/static/js/admin-api.js"></script>
     <script src="/static/js/admin-users.js"></script>
+    <script src="/static/js/side-collapse.js"></script>
 </body>
 </html>
