@@ -33,7 +33,7 @@
 
         /* 用户意见表格列宽（仅 suggestion Tab 生效） */
         #detailTable.suggestion-table th:nth-child(1),
-        #detailTable.suggestion-table td:nth-child(1) { width: 120px; } /* 时间 */
+        #detailTable.suggestion-table td:nth-child(1) { width: 120px; white-space: nowrap; } /* 时间 */
         #detailTable.suggestion-table th:nth-child(2),
         #detailTable.suggestion-table td:nth-child(2) { width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
         #detailTable.suggestion-table th:nth-child(3),
@@ -45,10 +45,15 @@
         #detailTable.suggestion-table th:nth-child(6),
         #detailTable.suggestion-table td:nth-child(6) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
         #detailTable.suggestion-table .clip { display: block; max-width: 100%; }
+        /* 状态列不继承问答历史表格的 min-width */
+        #detailTable.suggestion-table th:nth-child(4),
+        #detailTable.suggestion-table td:nth-child(4) { min-width: 0; }
 
         /* 可点击状态徽章 */
-        .status-badge-btn { cursor: pointer; border: none; font: inherit; }
-        .status-badge-btn:hover { filter: brightness(.95); }
+        .status-badge-btn { cursor: pointer; border: none; font: inherit; font-size: 12px; font-weight: 500; line-height: 1.5; transition: filter .15s, box-shadow .15s; }
+        .status-badge-btn::after { content: "▾"; margin-left: 4px; font-size: 10px; opacity: .75; }
+        .status-badge-btn:hover { filter: brightness(.93); box-shadow: 0 0 0 2px rgba(37, 99, 235, .25); }
+        .status-badge-btn:focus-visible { outline: 2px solid var(--primary); outline-offset: 1px; }
         .status-badge-btn:disabled { opacity: .5; cursor: wait; }
 
         /* 状态切换小菜单 */
@@ -123,9 +128,23 @@
     <div class="layout" id="layout" hidden>
         <aside class="side">
             <div class="side-brand"><div class="brand-mark">⚙</div>管理后台</div>
-            <nav class="side-nav">
-                <a id="navData" href="#" class="active">数据统计</a>
-                <a id="navUsers" href="#">用户管理</a>
+            <nav class="side-nav side-nav-collapsible" id="sideNav">
+                <div class="nav-group" data-nav-group="data">
+                    <button type="button" class="nav-toggle" id="navData" data-nav-toggle aria-expanded="false">数据统计<span class="nav-caret">▶</span></button>
+                    <div class="nav-sub">
+                        <a href="#secOverview" data-section="secOverview" class="active">概览</a>
+                        <a href="#detailCard" data-tab="history">问答历史</a>
+                        <a href="#detailCard" data-tab="feedback">反馈记录</a>
+                        <a href="#detailCard" data-tab="suggestion">用户意见</a>
+                        <a href="#kbInsightsCard" data-section="kbInsightsCard">知识库洞察</a>
+                    </div>
+                </div>
+                <div class="nav-group" data-nav-group="users">
+                    <button type="button" class="nav-toggle" data-nav-toggle aria-expanded="false">用户管理<span class="nav-caret">▶</span></button>
+                    <div class="nav-sub">
+                        <a id="navUsers" href="#">用户列表</a>
+                    </div>
+                </div>
             </nav>
             <div class="side-user">
                 <div><div class="name" id="sideName"></div><div class="role">管理员</div></div>
@@ -146,7 +165,7 @@
                 </div>
             </div>
 
-            <div class="stats">
+            <div class="stats" id="secOverview">
                 <div class="stat"><div class="label">问答总量</div><div class="value" id="sQueries">-</div><div class="sub">所选时间范围内</div></div>
                 <div class="stat"><div class="label">会话数</div><div class="value" id="sSessions">-</div><div class="sub">去重会话</div></div>
                 <div class="stat"><div class="label">活跃用户</div><div class="value" id="sActive">-</div><div class="sub" id="sUsers">注册用户 -</div></div>
@@ -274,7 +293,7 @@
                 </div>
             </div>
 
-            <div class="card">
+            <div class="card" id="detailCard">
                 <div class="card-head">
                     <div class="tabs" id="detailTabs">
                         <button type="button" data-tab="history" class="active">问答历史</button>

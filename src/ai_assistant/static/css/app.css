@@ -132,6 +132,22 @@ a { color: var(--primary); text-decoration: none; }
 }
 .side-nav a:hover { background: var(--sidebar-active); color: #e2e8f0; }
 .side-nav a.active { background: var(--sidebar-active); color: #fff; }
+
+/* 可折叠分组：父级按钮 + 子菜单 */
+.nav-group { margin-bottom: 2px; }
+.nav-toggle {
+    display: flex; align-items: center; gap: 8px;
+    width: 100%; padding: 9px 12px;
+    border: none; border-radius: 8px;
+    background: none; color: var(--sidebar-text);
+    font: inherit; text-align: left; cursor: pointer;
+}
+.nav-toggle:hover { background: var(--sidebar-active); color: #e2e8f0; }
+.nav-toggle .nav-caret { margin-left: auto; font-size: 10px; color: var(--sidebar-text); }
+.nav-group.open > .nav-toggle { color: #e2e8f0; }
+.nav-sub { display: none; padding: 2px 0 4px 12px; }
+.nav-group.open > .nav-sub { display: block; }
+.nav-sub a { padding: 7px 12px; font-size: 13px; }
 .side-user { padding: 16px 20px; border-top: 1px solid rgba(255, 255, 255, .08); font-size: 13px; }
 .side-user .name { color: #e2e8f0; font-weight: 500; }
 .side-user .role { font-size: 12px; }
@@ -171,14 +187,17 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .table .actions { white-space: nowrap; }
 .empty { padding: 40px 16px; text-align: center; color: var(--text-3); }
 
-/* 问答历史表格列宽优化 */
-.qa-table th:nth-child(1), .qa-table td:nth-child(1) { width: 140px; } /* 时间 */
-.qa-table th:nth-child(2), .qa-table td:nth-child(2) { width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
-.qa-table th:nth-child(3), .qa-table td:nth-child(3) { width: 60px; white-space: nowrap; } /* 来源 */
-.qa-table th:nth-child(4), .qa-table td:nth-child(4) { width: auto; } /* 问题 */
-.qa-table th:nth-child(5), .qa-table td:nth-child(5) { width: auto; } /* 回答/反馈内容 */
-.qa-table th:nth-child(6), .qa-table td:nth-child(6) { width: 70px; text-align: center; white-space: nowrap; } /* 反馈/类型 */
-.qa-table th:nth-child(7), .qa-table td:nth-child(7) { width: 60px; text-align: center; white-space: nowrap; } /* 详情按钮 */
+/* 问答历史 / 反馈记录表格列宽。
+   时间/用户/来源/反馈/操作为固定列，问题与回答（反馈内容）自适应并截断，
+   保证操作列留在视口内。 */
+.qa-table th:nth-child(1), .qa-table td:nth-child(1) { width: 120px; white-space: nowrap; } /* 时间 */
+.qa-table th:nth-child(2), .qa-table td:nth-child(2) { width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+.qa-table th:nth-child(3), .qa-table td:nth-child(3) { width: 100px; white-space: nowrap; } /* 来源 */
+.qa-table th:nth-child(4), .qa-table td:nth-child(4) { width: auto; min-width: 300px; } /* 问题 */
+.qa-table th:nth-child(5), .qa-table td:nth-child(5) { width: auto; min-width: 300px; } /* 回答 / 反馈内容 */
+.qa-table th:nth-child(6), .qa-table td:nth-child(6) { width: 100px; text-align: center; white-space: nowrap; } /* 反馈 / 类型 */
+.qa-table th:nth-child(7), .qa-table td:nth-child(7) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
+.qa-table .clip { display: block; max-width: 100%; }
 
 /* 用户管理表格列宽优化 */
 .users-table .col-check { width: 36px; text-align: center; }
@@ -252,6 +271,8 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
     .side { width: 100%; }
     .side-nav { display: flex; gap: 4px; overflow-x: auto; padding: 0 12px 8px; }
     .side-nav a { white-space: nowrap; }
+    .side-nav.side-nav-collapsible { display: block; overflow: visible; }
+    .nav-toggle { white-space: nowrap; }
     .side-user { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
     .side-user .btn { margin-top: 0; width: auto; }
     .content { padding: 20px 16px; }

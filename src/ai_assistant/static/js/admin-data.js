@@ -20,9 +20,70 @@
     var state = { days: 7, tab: 'history', page: 1, total: 0, rows: [] };
 
     $('sideName').textContent = me.display_name || me.name || me.username || '';
-    $('navData').href = App.url.adminData();
     $('navUsers').href = App.url.adminUsers();
     $('logoutBtn').addEventListener('click', App.logout);
+
+    // ---------- 左侧菜单折叠 ----------
+    var NAV_STORAGE_KEY = 'adminDataNavOpen';
+    var navGroups = Array.prototype.slice.call(document.querySelectorAll('#sideNav .nav-group'));
+
+    function readNavOpen() {
+        try {
+            var raw = localStorage.getItem(NAV_STORAGE_KEY);
+            return raw ? JSON.parse(raw) : null;
+        } catch (err) {
+            return null;
+        }
+    }
+
+    function saveNavOpen() {
+        var open = {};
+        navGroups.forEach(function (g) { open[g.dataset.navGroup] = g.classList.contains('open'); });
+        try { localStorage.setItem(NAV_STORAGE_KEY, JSON.stringify(open)); } catch (err) { /* 存储不可用时忽略 */ }
+    }
+
+    function setNavGroupOpen(group, open) {
+        group.classList.toggle('open', open);
+        var toggle = group.querySelector('[data-nav-toggle]');
+        if (!toggle) return;
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+        var caret = toggle.querySelector('.nav-caret');
+        if (caret) caret.textContent = open ? '▼' : '▶';
+    }
+
+    function setNavSubActive(link) {
+        document.querySelectorAll('#sideNav .nav-sub a').forEach(function (a) {
+            a.classList.toggle('active', a === link);
+        });
+    }
+
+    var savedNavOpen = readNavOpen();
+    navGroups.forEach(function (g) {
+        var key = g.dataset.navGroup;
+        var open = savedNavOpen && typeof savedNavOpen[key] === 'boolean' ? savedNavOpen[key] : key === 'data';
+        setNavGroupOpen(g, open);
+    });
+
+    $('sideNav').addEventListener('click', function (e) {
+        var toggle = e.target.closest('[data-nav-toggle]');
+        if (toggle) {
+            var group = toggle.closest('.nav-group');
+            if (!group) return;
+            setNavGroupOpen(group, !group.classList.contains('open'));
+            saveNavOpen();
+            return;
+        }
+        var subLink = e.target.closest('.nav-sub a');
+        if (!subLink) return;
+        var targetId = subLink.dataset.section || (subLink.dataset.tab ? 'detailCard' : '');
+        if (targetId) {
+            e.preventDefault();
+            setNavSubActive(subLink);
+            var target = $(targetId);
+            if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+        if (subLink.dataset.tab) activateDetailTab(subLink.dataset.tab);
+    });
 
     $('detailModal').addEventListener('click', function (e) {
         if (e.target.id === 'detailModal' || e.target.hasAttribute('data-close')) $('detailModal').hidden = true;
@@ -506,7 +567,8 @@
         var label = SUGGESTION_STATUS_TEXT[s] || s || '-';
         var tone = SUGGESTION_STATUS_BADGE[s] || '';
         return '<button type="button" class="badge status-badge-btn' + (tone ? ' ' + tone : '') +
-            '" data-status-idx="' + idx + '" title="点击修改状态">' + esc(label) + '</button>';
+            '" data-status-idx="' + idx + '" title="点击修改状态" aria-label="当前状态：' + esc(label) + '，点击修改">' +
+            esc(label) + '</button>';
     }
 
     function renderRows() {
@@ -782,14 +844,23 @@
         loadAll();
     });
 
-    $('detailTabs').addEventListener('click', function (e) {
-        var b = e.target.closest('[data-tab]');
-        if (!b) return;
-        $('detailTabs').querySelectorAll('button').forEach(function (x) { x.classList.toggle('active', x === b); });
-        state.tab = b.dataset.tab;
+    function activateDetailTab(tab) {
+        $('detailTabs').querySelectorAll('button').forEach(function (x) {
+            x.classList.toggle('active', x.dataset.tab === tab);
+        });
+        var navLink = document.querySelector('#sideNav .nav-sub a[data-tab="' + tab + '"]');
+        if (navLink) setNavSubActive(navLink);
+        if (state.tab === tab) return;
+        state.tab = tab;
         state.page = 1;
         syncFilterVisibility();
         loadDetail();
+    }
+
+    $('detailTabs').addEventListener('click', function (e) {
+        var b = e.target.closest('[data-tab]');
+        if (!b) return;
+        activateDetailTab(b.dataset.tab);
     });
 
     $('fStatus').addEventListener('change', function () { state.page = 1; loadDetail(); });
