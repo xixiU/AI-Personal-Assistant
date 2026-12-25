@@ -5,6 +5,23 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>用户管理 - 管理后台</title>
     <link rel="stylesheet" href="/static/css/app.css">
+    <style>
+        /* 查看历史弹窗表格列宽（覆盖 app.css 的 .qa-table 通用规则） */
+        #historyTable th:nth-child(1), #historyTable td:nth-child(1) { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 时间 */
+        #historyTable th:nth-child(2), #historyTable td:nth-child(2) { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+        #historyTable th:nth-child(3), #historyTable td:nth-child(3) { width: 90px; white-space: nowrap; } /* 来源 */
+        /* 问答历史：时间 / 用户 / 来源 / 问题 / 回答 / 反馈 / 操作 */
+        #historyTable.history-table th:nth-child(4), #historyTable.history-table td:nth-child(4) { width: auto; min-width: 0; text-align: left; white-space: normal; } /* 问题 */
+        #historyTable.history-table th:nth-child(5), #historyTable.history-table td:nth-child(5) { width: auto; min-width: 0; text-align: left; white-space: normal; } /* 回答 */
+        #historyTable.history-table th:nth-child(6), #historyTable.history-table td:nth-child(6) { width: 100px; min-width: 0; text-align: center; white-space: nowrap; } /* 反馈 */
+        #historyTable.history-table th:nth-child(7), #historyTable.history-table td:nth-child(7) { width: 80px; text-align: center; white-space: nowrap; } /* 操作 */
+        /* 反馈记录：时间 / 用户 / 来源 / 类型 / 问题 / 反馈内容 / 操作 */
+        #historyTable.feedback-table th:nth-child(4), #historyTable.feedback-table td:nth-child(4) { width: 100px; min-width: 0; text-align: center; white-space: nowrap; } /* 类型 */
+        #historyTable.feedback-table th:nth-child(5), #historyTable.feedback-table td:nth-child(5) { width: auto; min-width: 0; text-align: left; white-space: normal; } /* 问题 */
+        #historyTable.feedback-table th:nth-child(6), #historyTable.feedback-table td:nth-child(6) { width: auto; min-width: 0; text-align: left; white-space: normal; } /* 反馈内容 */
+        #historyTable.feedback-table th:nth-child(7), #historyTable.feedback-table td:nth-child(7) { width: 80px; text-align: center; white-space: nowrap; } /* 操作 */
+        #historyTable .clip { display: block; max-width: 100%; }
+    </style>
 </head>
 <body data-scope="admin">
     <div class="layout" id="layout" hidden>
@@ -182,7 +199,7 @@
                     </div>
                 </div>
                 <div class="table-wrap">
-                    <table class="table qa-table">
+                    <table class="table qa-table" id="historyTable">
                         <thead id="historyHead"></thead>
                         <tbody id="historyRows"><tr><td class="empty">加载中…</td></tr></tbody>
                     </table>

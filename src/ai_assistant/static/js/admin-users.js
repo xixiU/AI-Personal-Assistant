@@ -332,6 +332,9 @@
     function renderHistoryHead() {
         var heads = HEADS[historyState.tab];
         $('historyHead').innerHTML = '<tr>' + heads.map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr>';
+        var table = $('historyTable');
+        table.classList.toggle('history-table', historyState.tab === 'history');
+        table.classList.toggle('feedback-table', historyState.tab === 'feedback');
     }
 
     function userCell(r) { return App.escape(r.user_name || r.user_id || '（未关联账号）'); }
