@@ -127,6 +127,12 @@
         /** 删除用户意见，返回 200 */
         deleteUserSuggestion: function (suggestionId) {
             return App.del('/api/admin/user-suggestions/' + enc(suggestionId));
+        },
+        /** 更新用户意见状态，data 为更新后的记录 */
+        updateUserSuggestion: function (suggestionId, status, adminNote) {
+            var body = { status: status };
+            if (adminNote !== undefined) body.admin_note = adminNote;
+            return App.patch('/api/admin/user-suggestions/' + enc(suggestionId), body);
         }
     };
 

@@ -138,6 +138,7 @@
         get:  function (path, opts) { return App.request('GET', path, undefined, opts); },
         post: function (path, body, opts) { return App.request('POST', path, body === undefined ? {} : body, opts); },
         put:  function (path, body, opts) { return App.request('PUT', path, body === undefined ? {} : body, opts); },
+        patch: function (path, body, opts) { return App.request('PATCH', path, body === undefined ? {} : body, opts); },
         del:  function (path, opts) { return App.request('DELETE', path, undefined, opts); },
 
         qs: function (params) {

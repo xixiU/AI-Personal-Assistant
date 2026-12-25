@@ -31,6 +31,53 @@
             }
         }
 
+        /* 用户意见表格列宽（仅 suggestion Tab 生效） */
+        #detailTable.suggestion-table th:nth-child(1),
+        #detailTable.suggestion-table td:nth-child(1) { width: 120px; } /* 时间 */
+        #detailTable.suggestion-table th:nth-child(2),
+        #detailTable.suggestion-table td:nth-child(2) { width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+        #detailTable.suggestion-table th:nth-child(3),
+        #detailTable.suggestion-table td:nth-child(3) { width: 100px; white-space: nowrap; } /* 来源 */
+        #detailTable.suggestion-table th:nth-child(4),
+        #detailTable.suggestion-table td:nth-child(4) { width: 100px; text-align: center; white-space: nowrap; } /* 状态 */
+        #detailTable.suggestion-table th:nth-child(5),
+        #detailTable.suggestion-table td:nth-child(5) { width: auto; min-width: 300px; } /* 建议内容 */
+        #detailTable.suggestion-table th:nth-child(6),
+        #detailTable.suggestion-table td:nth-child(6) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
+        #detailTable.suggestion-table .clip { display: block; max-width: 100%; }
+
+        /* 可点击状态徽章 */
+        .status-badge-btn { cursor: pointer; border: none; font: inherit; }
+        .status-badge-btn:hover { filter: brightness(.95); }
+        .status-badge-btn:disabled { opacity: .5; cursor: wait; }
+
+        /* 状态切换小菜单 */
+        .status-menu {
+            position: fixed;
+            z-index: 1000;
+            background: var(--surface);
+            border: 1px solid var(--border);
+            border-radius: 10px;
+            box-shadow: 0 8px 24px rgba(0, 0, 0, .15);
+            padding: 4px;
+            min-width: 120px;
+        }
+        .status-menu button {
+            display: block;
+            width: 100%;
+            border: none;
+            background: none;
+            text-align: left;
+            padding: 6px 12px;
+            border-radius: 6px;
+            font: inherit;
+            font-size: 13px;
+            color: var(--text);
+            cursor: pointer;
+        }
+        .status-menu button:hover { background: var(--surface-2); }
+        .status-menu button.active { font-weight: 600; }
+
         /* 知识库引用洞察：内层面板（避免嵌套 .card 的上下间距/阴影） */
         .kb-panel {
             border: 1px solid var(--border);
@@ -262,7 +309,7 @@
                     </div>
                 </div>
                 <div class="table-wrap">
-                    <table class="table qa-table">
+                    <table class="table qa-table" id="detailTable">
                         <thead id="detailHead"></thead>
                         <tbody id="detailRows"><tr><td class="empty">加载中…</td></tr></tbody>
                     </table>
@@ -285,6 +332,9 @@
             <div class="modal-body" id="detailBody"></div>
         </div>
     </div>
+
+    <!-- 状态切换小菜单 -->
+    <div class="status-menu" id="statusMenu" hidden></div>
 
     <script src="/static/js/api.js"></script>
     <script src="/static/js/admin-api.js"></script>

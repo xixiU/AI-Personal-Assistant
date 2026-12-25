@@ -246,6 +246,66 @@ class UserSuggestionDBQuery:
                 "by_status": {"pending": 0, "processed": 0, "closed": 0}
             }
 
+    def update_status(
+        self,
+        suggestion_id: str,
+        status: str,
+        admin_note: Optional[str] = None
+    ) -> Optional[Dict]:
+        """
+        更新用户建议状态
+
+        Args:
+            suggestion_id: 建议 ID
+            status: 新状态（pending/processed/closed）
+            admin_note: 管理员备注（可选）
+
+        Returns:
+            更新后的记录字典，失败返回 None
+        """
+        try:
+            # 验证状态值
+            valid_statuses = {'pending', 'processed', 'closed'}
+            if status not in valid_statuses:
+                logger.warning(f"无效的状态值: {status}")
+                return None
+
+            with self.db_manager.get_session() as session:
+                # 查询记录
+                record = session.query(UserSuggestionDB).filter(
+                    UserSuggestionDB.suggestion_id == suggestion_id
+                ).first()
+
+                if not record:
+                    logger.warning(f"用户建议记录不存在: {suggestion_id}")
+                    return None
+
+                # 更新状态
+                old_status = record.status.value
+                if status == 'pending':
+                    record.status = SuggestionStatus.PENDING
+                    record.processed_at = None
+                elif status == 'processed':
+                    record.status = SuggestionStatus.PROCESSED
+                    if not record.processed_at:
+                        record.processed_at = datetime.now()
+                elif status == 'closed':
+                    record.status = SuggestionStatus.CLOSED
+                    if not record.processed_at:
+                        record.processed_at = datetime.now()
+
+                # 更新管理员备注（如果提供）
+                if admin_note is not None:
+                    record.admin_note = admin_note
+
+                # 提交由 get_session 自动完成
+                logger.info(f"更新用户建议状态: {suggestion_id}, {old_status} -> {status}")
+                return record.to_dict()
+
+        except Exception as e:
+            logger.error(f"更新用户建议状态失败: {suggestion_id}, 错误: {e}", exc_info=True)
+            return None
+
     def delete(self, suggestion_id: str) -> bool:
         """
         删除用户建议记录

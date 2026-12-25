@@ -484,6 +484,7 @@
 
     function renderHead() {
         $('detailHead').innerHTML = '<tr>' + currentHeads().map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr>';
+        $('detailTable').classList.toggle('suggestion-table', isSuggestionView());
     }
 
     function userCell(r) { return esc(r.user_name || r.user_id || '（未关联账号）'); }
@@ -498,6 +499,14 @@
         var label = SUGGESTION_STATUS_TEXT[s] || s || '-';
         var tone = SUGGESTION_STATUS_BADGE[s] || '';
         return '<span class="badge' + (tone ? ' ' + tone : '') + '">' + esc(label) + '</span>';
+    }
+
+    /** 表格内可点击的状态徽章（点击后弹出状态切换菜单） */
+    function suggestionStatusBtn(s, idx) {
+        var label = SUGGESTION_STATUS_TEXT[s] || s || '-';
+        var tone = SUGGESTION_STATUS_BADGE[s] || '';
+        return '<button type="button" class="badge status-badge-btn' + (tone ? ' ' + tone : '') +
+            '" data-status-idx="' + idx + '" title="点击修改状态">' + esc(label) + '</button>';
     }
 
     function renderRows() {
@@ -516,11 +525,12 @@
                     feedbackBadge(r.feedback_type)
                 ];
             } else if (isSuggestionView()) {
+                var content = r.content || '';
                 cells = [
                     esc(r.created_at || '-'), userCell(r),
                     esc(SUGGESTION_SOURCE_TEXT[r.source] || r.source || '-'),
-                    suggestionBadge(r.status),
-                    '<div class="clip">' + esc(r.content || '-') + '</div>'
+                    suggestionStatusBtn(r.status, i),
+                    '<div class="clip" title="' + esc(content) + '">' + esc(content || '-') + '</div>'
                 ];
             } else {
                 var like = r.feedback_type === 'like';
@@ -634,7 +644,75 @@
         return '问答详情';
     }
 
+    // ---------- 状态切换小菜单（用户意见） ----------
+    var statusMenuIdx = -1;
+    function hideStatusMenu() {
+        $('statusMenu').hidden = true;
+        $('statusMenu').innerHTML = '';
+        statusMenuIdx = -1;
+    }
+
+    function openStatusMenu(btn, idx) {
+        var r = state.rows[idx];
+        if (!r) return;
+        statusMenuIdx = idx;
+        var cur = r.status;
+        var menu = $('statusMenu');
+        menu.innerHTML = ['pending', 'processed', 'closed'].map(function (s) {
+            return '<button type="button" data-new-status="' + s + '"' +
+                (s === cur ? ' class="active"' : '') + '>' +
+                esc(SUGGESTION_STATUS_TEXT[s]) + (s === cur ? ' ✓' : '') + '</button>';
+        }).join('');
+        var rect = btn.getBoundingClientRect();
+        menu.hidden = false;
+        var left = Math.min(rect.left, window.innerWidth - menu.offsetWidth - 8);
+        var top = rect.bottom + 4;
+        if (top + menu.offsetHeight > window.innerHeight - 8) {
+            top = rect.top - menu.offsetHeight - 4;
+        }
+        menu.style.left = Math.max(8, left) + 'px';
+        menu.style.top = Math.max(8, top) + 'px';
+    }
+
+    async function changeSuggestionStatus(idx, newStatus) {
+        var r = state.rows[idx];
+        hideStatusMenu();
+        if (!r || !r.suggestion_id || r.status === newStatus) return;
+        try {
+            var res = await AdminApi.updateUserSuggestion(r.suggestion_id, newStatus);
+            var updated = (res && res.data) || null;
+            r.status = (updated && updated.status) || newStatus;
+            if (updated && updated.processed_at !== undefined) r.processed_at = updated.processed_at;
+            if (updated && updated.admin_note !== undefined) r.admin_note = updated.admin_note;
+            App.toast('状态已更新为「' + (SUGGESTION_STATUS_TEXT[r.status] || r.status) + '」', 'success');
+            renderRows();
+        } catch (err) {
+            if (err.status !== 401) App.toast(err.message || '状态更新失败', 'error');
+        }
+    }
+
+    $('statusMenu').addEventListener('click', function (e) {
+        var b = e.target.closest('[data-new-status]');
+        if (!b) return;
+        changeSuggestionStatus(statusMenuIdx, b.dataset.newStatus);
+    });
+    document.addEventListener('click', function (e) {
+        if ($('statusMenu').hidden) return;
+        if (e.target.closest('#statusMenu') || e.target.closest('[data-status-idx]')) return;
+        hideStatusMenu();
+    });
+    window.addEventListener('resize', hideStatusMenu);
+    document.addEventListener('keydown', function (e) {
+        if (e.key === 'Escape') hideStatusMenu();
+    });
+
     $('detailRows').addEventListener('click', function (e) {
+        var statusBtn = e.target.closest('[data-status-idx]');
+        if (statusBtn) {
+            e.stopPropagation();
+            openStatusMenu(statusBtn, +statusBtn.dataset.statusIdx);
+            return;
+        }
         var delBtn = e.target.closest('[data-del]');
         if (delBtn) {
             deleteRow(delBtn, +delBtn.dataset.del);

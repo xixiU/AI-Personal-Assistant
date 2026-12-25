@@ -995,3 +995,62 @@ def delete_user_suggestion(suggestion_id: str):
     except Exception as e:
         logger.error(f"删除用户意见异常: suggestion_id={suggestion_id}, {e}", exc_info=True)
         return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
+
+
+@admin_bp.route('/user-suggestions/<suggestion_id>', methods=['PATCH'])
+def update_user_suggestion_status(suggestion_id: str):
+    """
+    更新用户意见状态
+
+    需要管理员权限（由 admin_bp.before_request 统一校验）。
+
+    Args:
+        suggestion_id: 用户意见记录 ID（从 URL 路径获取）
+
+    请求体：
+        {
+            "status": "pending|processed|closed",
+            "admin_note": "管理员备注（可选）"
+        }
+
+    响应：
+        200: {"success": true, "message": "更新成功", "data": {...更新后的记录...}}
+        400: {"success": false, "message": "状态参数无效", "code": "INVALID_PARAMETER"}
+        404: {"success": false, "message": "记录不存在", "code": "NOT_FOUND"}
+        503: {"success": false, "message": "服务未初始化", "code": "SERVICE_UNAVAILABLE"}
+        500: {"success": false, "message": "服务器内部错误", "code": "INTERNAL_ERROR"}
+    """
+    try:
+        data = request.get_json() or {}
+        status = data.get('status')
+        admin_note = data.get('admin_note')
+
+        # 参数验证
+        if not status:
+            return jsonify(error_response("缺少 status 参数", "INVALID_PARAMETER")), 400
+        if status not in ('pending', 'processed', 'closed'):
+            return jsonify(error_response("状态参数无效", "INVALID_PARAMETER")), 400
+
+        # 导入用户意见数据库查询模块
+        from ai_assistant.api.data import _user_suggestion_db
+
+        if not _user_suggestion_db:
+            logger.warning("用户意见服务未初始化")
+            return jsonify(error_response("服务未初始化", "SERVICE_UNAVAILABLE")), 503
+
+        # 调用数据库更新方法
+        updated = _user_suggestion_db.update_status(suggestion_id, status, admin_note)
+
+        if not updated:
+            logger.warning(f"用户意见记录不存在: suggestion_id={suggestion_id}")
+            return jsonify(error_response("记录不存在", "NOT_FOUND")), 404
+
+        logger.info(
+            f"管理员更新用户意见状态: suggestion_id={suggestion_id}, "
+            f"status={status}, admin={request.current_user.get('username')}"
+        )
+        return jsonify(success_response(updated, message="更新成功")), 200
+
+    except Exception as e:
+        logger.error(f"更新用户意见状态异常: suggestion_id={suggestion_id}, {e}", exc_info=True)
+        return jsonify(error_response("服务器内部错误", "INTERNAL_ERROR")), 500
