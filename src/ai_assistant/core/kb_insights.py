@@ -77,7 +77,7 @@ class KBInsightsQuery:
                     ChatHistoryDB.query,
                     ChatHistoryDB.user_name,
                     ChatHistoryDB.timestamp,
-                    ChatHistoryDB.metadata,
+                    ChatHistoryDB.extra_data,
                 ).filter(
                     ChatHistoryDB.timestamp >= start_date
                 ).all()
@@ -87,7 +87,7 @@ class KBInsightsQuery:
                         "query": row.query or "",
                         "user_name": row.user_name or "",
                         "timestamp": row.timestamp,
-                        "metadata": row.metadata if isinstance(row.metadata, dict) else {},
+                        "metadata": row.extra_data if isinstance(row.extra_data, dict) else {},
                     }
                     for row in rows
                 ]

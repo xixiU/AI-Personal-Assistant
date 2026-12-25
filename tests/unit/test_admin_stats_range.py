@@ -45,19 +45,19 @@ def stats_env(tmp_path):
         s.add(ChatHistoryDB(
             record_id="r-recent-1", timestamp=now - timedelta(days=2),
             session_id="sess-a", source="feishu", query="近期问题A", answer="答",
-            user_id="u1", user_name="张三", metadata={"mode": "rag"},
+            user_id="u1", user_name="张三", extra_data={"mode": "rag"},
         ))
         s.add(ChatHistoryDB(
             record_id="r-recent-2", timestamp=now - timedelta(days=1),
             session_id="sess-b", source="web", query="近期问题B", answer="答",
-            user_id="u2", user_name="李四", metadata={"mode": "normal"},
+            user_id="u2", user_name="李四", extra_data={"mode": "normal"},
         ))
     # 远期（40 天前）：1 条问答、1 个会话、1 踩
     with mgr.get_session() as s:
         s.add(ChatHistoryDB(
             record_id="r-old-1", timestamp=now - timedelta(days=40),
             session_id="sess-c", source="feishu", query="远期问题", answer="答",
-            user_id="u3", user_name="王五", metadata={"mode": "rag"},
+            user_id="u3", user_name="王五", extra_data={"mode": "rag"},
         ))
     with mgr.get_session() as s:
         s.add(FeedbackDB(

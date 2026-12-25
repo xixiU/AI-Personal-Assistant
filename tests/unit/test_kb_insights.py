@@ -37,7 +37,7 @@ def _add_history(mgr, record_id, metadata, query="问题", user_name="张三", m
             answer="回答",
             user_id="u1",
             user_name=user_name,
-            metadata=metadata,
+            extra_data=metadata,
         ))
 
 
