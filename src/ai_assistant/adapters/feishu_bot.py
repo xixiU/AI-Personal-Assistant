@@ -342,13 +342,76 @@ class FeishuBotAdapter(IMAdapter):
 
             original_query = history_record.get("query", "")
             original_answer = history_record.get("answer", "")
+            metadata_dict = history_record.get("metadata", {})
 
             if not original_query:
                 logger.error(f"❌ 原始问题为空: record_id={record_id}")
                 self._send_error_message_to_chat(chat_id, "原始问题为空")
                 return
 
+            # 从 metadata 中提取原始问题的附件（图片、日志文件等）
+            images = metadata_dict.get("images", []) if metadata_dict else []
+            log_files = metadata_dict.get("log_files", []) if metadata_dict else []
+
+            logger.info(
+                f"准备重新生成: record_id={record_id}, "
+                f"query_len={len(original_query)}, images={len(images)}, log_files={len(log_files)}"
+            )
+
             # 2. 构造重新生成的消息列表（三轮对话）
+            # 第一条用户消息：包含完整的原始问题（文本 + 图片 + 日志文件）
+            first_user_contents = [Content(type="text", data=original_query)]
+
+            # 添加图片内容块（从保存的文件路径重新读取）
+            for image_path in images:
+                try:
+                    import base64
+                    with open(image_path, 'rb') as f:
+                        image_bytes = f.read()
+                    image_b64 = base64.b64encode(image_bytes).decode('utf-8')
+
+                    # 推断 media_type
+                    if image_path.lower().endswith('.png'):
+                        media_type = 'image/png'
+                    elif image_path.lower().endswith(('.jpg', '.jpeg')):
+                        media_type = 'image/jpeg'
+                    elif image_path.lower().endswith('.gif'):
+                        media_type = 'image/gif'
+                    elif image_path.lower().endswith('.webp'):
+                        media_type = 'image/webp'
+                    else:
+                        media_type = 'image/png'  # 默认
+
+                    first_user_contents.append(Content(
+                        type="image",
+                        data={"data": image_b64, "media_type": media_type, "path": image_path}
+                    ))
+                    logger.debug(f"已添加图片到重新生成消息: {image_path}")
+                except Exception as e:
+                    logger.warning(f"读取图片文件失败（跳过）: {image_path}, error={e}")
+
+            # 添加日志文件内容块（从保存的文件路径重新读取）
+            for log_file_path in log_files:
+                try:
+                    with open(log_file_path, 'r', encoding='utf-8', errors='ignore') as f:
+                        log_text = f.read()
+
+                    import os
+                    file_name = os.path.basename(log_file_path)
+
+                    first_user_contents.append(Content(
+                        type="log_file",
+                        data={
+                            "name": file_name,
+                            "path": log_file_path,
+                            "text": log_text,
+                            "note": "重新生成时读取的原始附件"
+                        }
+                    ))
+                    logger.debug(f"已添加日志文件到重新生成消息: {log_file_path}")
+                except Exception as e:
+                    logger.warning(f"读取日志文件失败（跳过）: {log_file_path}, error={e}")
+
             # 默认反馈指令（用户未填写具体原因时）
             if not feedback_text or not feedback_text.strip():
                 feedback_instruction = "未填写具体原因，请重新审视问题并给出更准确的回答"
@@ -360,7 +423,7 @@ class FeishuBotAdapter(IMAdapter):
             messages = [
                 Message(
                     role="user",
-                    content=[Content(type="text", data=original_query)],
+                    content=first_user_contents,  # 完整的原始问题（文本 + 图片 + 日志）
                     timestamp=datetime.now()
                 ),
                 Message(

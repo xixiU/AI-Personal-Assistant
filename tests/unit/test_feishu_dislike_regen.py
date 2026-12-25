@@ -37,6 +37,7 @@ def test_submit_dislike_feedback_returns_progress_card():
     # Mock 依赖
     mock_feedback_mgr = MagicMock()
     mock_feedback_mgr.save_feedback.return_value = "feedback_123"
+    mock_feedback_mgr.get_feedbacks_by_record_id.return_value = []  # 新记录暂无反馈
     adapter.feedback_manager_ref = mock_feedback_mgr
 
     # Mock assistant 和 config
@@ -44,7 +45,20 @@ def test_submit_dislike_feedback_returns_progress_card():
     mock_assistant.config.feedback_dir = "./data/feedback"
     mock_assistant.db_manager = None
     adapter.assistant = mock_assistant
-    adapter.chat_history_manager = MagicMock()
+
+    # Mock chat_history_manager 返回正确的 history_record
+    mock_chat_history_mgr = MagicMock()
+    mock_chat_history_mgr.get_record_by_id.return_value = {
+        "record_id": "record_abc",
+        "query": "什么是 Docker？",
+        "answer": "Docker 是容器化平台。",
+        "metadata": {"mode": "rag", "doc_count": 3},
+        "timestamp": datetime.now().isoformat(),
+    }
+    adapter.chat_history_manager = mock_chat_history_mgr
+
+    # Mock _resolve_ticket_button_args 返回空字典（避免序列化 Mock 对象）
+    adapter._resolve_ticket_button_args = MagicMock(return_value={})
 
     # Mock 后台线程启动（不实际执行）
     with patch("threading.Thread") as mock_thread:
