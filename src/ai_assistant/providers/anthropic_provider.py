@@ -2961,6 +2961,14 @@ class AnthropicProvider(AIProvider):
         trim_reject_reason = None
         # 空回复重试标记：最终轮 end_turn 但无非空 text block 时，追加 user 提示重试一次
         empty_reply_retried = False
+        # max_tokens 截断重试标记：本轮 stop_reason=max_tokens、输出全耗在 thinking、
+        # 没有给用户的 text，却还带了 tool_use。继续执行工具只会再烧一轮，
+        # 最后一轮还会落成「抱歉，未能生成有效回复。」。最多重试一次，避免死循环。
+        max_tokens_retried = False
+        # 下一轮请求的 max_tokens。默认 8192（提高输出上限，避免 thinking 吃光预算导致无输出）；
+        # 截断重试时降到 2000，逼模型把预算留给结论而不是再写一整段 thinking。
+        default_max_tokens = 8192
+        request_max_tokens = default_max_tokens
 
         while True:
             round_num += 1
@@ -2998,7 +3006,7 @@ class AnthropicProvider(AIProvider):
                     mode="Agentic",
                     doc_context=doc_context,
                     model=self.model,
-                    max_tokens=4096,
+                    max_tokens=request_max_tokens,
                     system=system_prompt,
                     messages=api_messages,
                     tools=tools_schema,
@@ -3049,6 +3057,47 @@ class AnthropicProvider(AIProvider):
                     isinstance(b, dict) and b.get("type") == "text" and b.get("text", "").strip()
                     for b in assistant_content
                 )
+
+                # max_tokens 截断且无有效 text：输出 token 全耗在 thinking 上，
+                # 但响应里还挂着 tool_use。继续执行工具只会再烧一轮，
+                # 最终轮还可能直接落成「抱歉，未能生成有效回复。」。
+                # 这里不执行工具，追加收敛提示并降 max_tokens 重试一次。
+                #
+                # 注意不能把带 tool_use 的 assistant 消息原样 append 后直接接 user 提示：
+                # 下一条 user 消息里没有配对的 tool_result，请求体自检会判定非法并 400。
+                # 所以本轮 tool_use 直接丢弃，用占位 text 保持 user/assistant 交替。
+                if (
+                    response.stop_reason == "max_tokens"
+                    and not has_real_content
+                    and tool_uses
+                    and not max_tokens_retried
+                ):
+                    from ai_assistant.core.trace_context import get_trace_id
+                    block_types = [getattr(b, "type", "?") for b in (response.content or [])]
+                    logger.warning(
+                        f"max_tokens 截断且无有效文本: request_id={get_trace_id()}, round={round_num}, "
+                        f"stop_reason={response.stop_reason}, "
+                        f"tokens(in:{response.usage.input_tokens},out:{response.usage.output_tokens}), "
+                        f"block_types={block_types}, tool_uses={len(tool_uses)}, "
+                        f"model={getattr(response, 'model', None) or self.model}, "
+                        f"不执行本轮工具，降 max_tokens 至 2000 后重试一次"
+                    )
+                    max_tokens_retried = True
+                    request_max_tokens = 2000
+                    api_messages.append({
+                        "role": "assistant",
+                        "content": [{"type": "text", "text": "（本轮输出达到长度上限，工具调用未执行）"}],
+                    })
+                    api_messages.append({
+                        "role": "user",
+                        "content": "请直接给出简洁的分析结论，不要再调用工具。",
+                    })
+                    continue
+
+                # 降额只作用于紧随其后的那一轮重试；本轮（重试轮）响应回来后恢复默认值，
+                # 避免截断重试之后的所有轮次都一直按 2000 截断正常输出。
+                if request_max_tokens != default_max_tokens:
+                    request_max_tokens = default_max_tokens
 
                 # 将 assistant 消息加入对话历史。
                 # content 为空数组会被上游以 400 拒绝，所以必须兜一个占位 text：
