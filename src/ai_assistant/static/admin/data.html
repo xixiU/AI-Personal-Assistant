@@ -45,6 +45,38 @@
         #detailTable.suggestion-table th:nth-child(6),
         #detailTable.suggestion-table td:nth-child(6) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
         #detailTable.suggestion-table .clip { display: block; max-width: 100%; }
+        /* 问答历史 Tab：时间 / 用户 / 来源 / 问题 / 回答 / 反馈 / 操作（覆盖 app.css 的 .qa-table 通用规则） */
+        #detailTable.history-table th:nth-child(1),
+        #detailTable.history-table td:nth-child(1) { width: 120px; white-space: nowrap; } /* 时间 */
+        #detailTable.history-table th:nth-child(2),
+        #detailTable.history-table td:nth-child(2) { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+        #detailTable.history-table th:nth-child(3),
+        #detailTable.history-table td:nth-child(3) { width: 100px; white-space: nowrap; } /* 来源 */
+        #detailTable.history-table th:nth-child(4),
+        #detailTable.history-table td:nth-child(4) { width: auto; min-width: 400px; } /* 问题 */
+        #detailTable.history-table th:nth-child(5),
+        #detailTable.history-table td:nth-child(5) { width: auto; min-width: 400px; } /* 回答 */
+        #detailTable.history-table th:nth-child(6),
+        #detailTable.history-table td:nth-child(6) { width: 100px; text-align: center; white-space: nowrap; } /* 反馈 */
+        #detailTable.history-table th:nth-child(7),
+        #detailTable.history-table td:nth-child(7) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
+
+        /* 反馈记录 Tab：时间 / 用户 / 来源 / 类型 / 问题 / 反馈内容 / 操作 */
+        #detailTable.feedback-table th:nth-child(1),
+        #detailTable.feedback-table td:nth-child(1) { width: 120px; white-space: nowrap; } /* 时间 */
+        #detailTable.feedback-table th:nth-child(2),
+        #detailTable.feedback-table td:nth-child(2) { width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
+        #detailTable.feedback-table th:nth-child(3),
+        #detailTable.feedback-table td:nth-child(3) { width: 100px; white-space: nowrap; } /* 来源 */
+        #detailTable.feedback-table th:nth-child(4),
+        #detailTable.feedback-table td:nth-child(4) { width: 100px; min-width: 0; text-align: center; white-space: nowrap; } /* 类型 */
+        #detailTable.feedback-table th:nth-child(5),
+        #detailTable.feedback-table td:nth-child(5) { width: auto; min-width: 400px; } /* 问题 */
+        #detailTable.feedback-table th:nth-child(6),
+        #detailTable.feedback-table td:nth-child(6) { width: auto; min-width: 400px; text-align: left; white-space: normal; } /* 反馈内容 */
+        #detailTable.feedback-table th:nth-child(7),
+        #detailTable.feedback-table td:nth-child(7) { width: 120px; text-align: center; white-space: nowrap; } /* 操作 */
+
         /* 状态列不继承问答历史表格的 min-width */
         #detailTable.suggestion-table th:nth-child(4),
         #detailTable.suggestion-table td:nth-child(4) { min-width: 0; }

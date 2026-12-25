@@ -545,7 +545,10 @@
 
     function renderHead() {
         $('detailHead').innerHTML = '<tr>' + currentHeads().map(function (h) { return '<th>' + h + '</th>'; }).join('') + '</tr>';
-        $('detailTable').classList.toggle('suggestion-table', isSuggestionView());
+        var table = $('detailTable');
+        table.classList.toggle('suggestion-table', isSuggestionView());
+        table.classList.toggle('history-table', state.tab === 'history');
+        table.classList.toggle('feedback-table', state.tab === 'feedback');
     }
 
     function userCell(r) { return esc(r.user_name || r.user_id || '（未关联账号）'); }
