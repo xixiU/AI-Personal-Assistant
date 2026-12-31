@@ -473,6 +473,7 @@ def log_subcall_timing(
     ok: bool,
     error: str = "",
     error_detail: str = "",
+    account_name: str = "",
 ) -> None:
     """
     子调用耗时日志：只打元信息（subcall/实际模型/耗时/成败/异常类型/异常摘要），
@@ -482,13 +483,15 @@ def log_subcall_timing(
     error_detail 传异常消息摘要（推荐 exception_chain_summary(e)，已压成单行并限长），
     不要直接传未经处理的 str(e) 全文——上游报文可能回显用户提问。
     本函数内部再用 summarize_text 做二次摘要，防止超长/多行内容刷屏。
+    account_name 传入账号名（从账号池选择时），为空则不打印（如未使用账号池）。
     """
     status = "ok" if ok else f"failed({error or 'unknown'})"
     detail_part = ""
     if not ok and error_detail:
         detail_part = f", error_detail={summarize_text(error_detail, label='error')}"
+    account_part = f", account={account_name}" if account_name else ""
     logger.info(
-        f"子调用耗时: subcall={subcall}, model={model}, elapsed_ms={elapsed_ms}, "
+        f"子调用耗时: subcall={subcall}, model={model}{account_part}, elapsed_ms={elapsed_ms}, "
         f"result={status}{detail_part}"
     )
 

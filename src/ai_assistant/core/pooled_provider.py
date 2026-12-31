@@ -236,6 +236,7 @@ class PooledProvider(AIProvider):
                 feedback_manager=feedback_manager,
                 secondary_config=secondary_config,
                 timeout_retries=timeout_retries,
+                account_name=cfg.name,
             )
         if cfg.provider == "openai":
             from ai_assistant.providers.openai_provider import OpenAIProvider
@@ -245,6 +246,7 @@ class PooledProvider(AIProvider):
                 model=cfg.model,
                 timeout=timeout,
                 secondary_config=secondary_config,
+                account_name=cfg.name,
             )
         raise ValueError(f"账号 {cfg.name} 的 provider={cfg.provider!r} 不支持（仅支持 anthropic / openai）")
 
@@ -458,13 +460,39 @@ class PooledProvider(AIProvider):
         selected = self._active_provider()
         if selected is None:
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
-        return selected[1].extract_keywords(query_text)
+        account, provider = selected
+        logger.info(
+            f"子调用选择账号: subcall=extract_keywords, name={account.config.name}, "
+            f"pool={account.config.pool}, provider={account.config.provider}, model={account.config.model}"
+        )
+        try:
+            return provider.extract_keywords(query_text)
+        except Exception as e:
+            error_type = classify_exception(e)
+            logger.warning(
+                f"子调用失败: subcall=extract_keywords, name={account.config.name}, "
+                f"error={type(e).__name__}, classified={error_type}"
+            )
+            raise
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
         selected = self._active_provider()
         if selected is None:
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
-        return selected[1].classify_prompt_safety(query_text)
+        account, provider = selected
+        logger.info(
+            f"子调用选择账号: subcall=classify_prompt_safety, name={account.config.name}, "
+            f"pool={account.config.pool}, provider={account.config.provider}, model={account.config.model}"
+        )
+        try:
+            return provider.classify_prompt_safety(query_text)
+        except Exception as e:
+            error_type = classify_exception(e)
+            logger.warning(
+                f"子调用失败: subcall=classify_prompt_safety, name={account.config.name}, "
+                f"error={type(e).__name__}, classified={error_type}"
+            )
+            raise
 
     def filter_docs_by_relevance(
         self, query: str, candidates: List[Dict[str, Any]], max_docs: int = 3
@@ -472,7 +500,20 @@ class PooledProvider(AIProvider):
         selected = self._active_provider()
         if selected is None:
             return []
-        return selected[1].filter_docs_by_relevance(query, candidates, max_docs=max_docs)
+        account, provider = selected
+        logger.info(
+            f"子调用选择账号: subcall=filter_docs_by_relevance, name={account.config.name}, "
+            f"pool={account.config.pool}, provider={account.config.provider}, model={account.config.model}"
+        )
+        try:
+            return provider.filter_docs_by_relevance(query, candidates, max_docs=max_docs)
+        except Exception as e:
+            error_type = classify_exception(e)
+            logger.warning(
+                f"子调用失败: subcall=filter_docs_by_relevance, name={account.config.name}, "
+                f"error={type(e).__name__}, classified={error_type}"
+            )
+            raise
 
     def _call_relevance_subcall(
         self,
@@ -483,7 +524,20 @@ class PooledProvider(AIProvider):
         selected = self._active_provider()
         if selected is None:
             return '{"related": []}'
-        return selected[1]._call_relevance_subcall(system_prompt, messages, model=model)  # noqa: SLF001
+        account, provider = selected
+        logger.info(
+            f"子调用选择账号: subcall=recent_history_relevance, name={account.config.name}, "
+            f"pool={account.config.pool}, provider={account.config.provider}, model={account.config.model}"
+        )
+        try:
+            return provider._call_relevance_subcall(system_prompt, messages, model=model)  # noqa: SLF001
+        except Exception as e:
+            error_type = classify_exception(e)
+            logger.warning(
+                f"子调用失败: subcall=recent_history_relevance, name={account.config.name}, "
+                f"error={type(e).__name__}, classified={error_type}"
+            )
+            raise
 
     def _call_subcall(
         self,

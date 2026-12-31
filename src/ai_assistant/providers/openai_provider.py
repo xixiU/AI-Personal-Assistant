@@ -103,6 +103,7 @@ class OpenAIProvider(AIProvider):
         model: str = "gpt-4",
         timeout: int = 30,
         secondary_config: Optional[Dict[str, Any]] = None,
+        account_name: str = "",
     ):
         """
         初始化 OpenAI Provider
@@ -113,8 +114,10 @@ class OpenAIProvider(AIProvider):
             model: 模型名称
             timeout: 请求超时时间（秒）
             secondary_config: 二级模型配置字典（可选），包含 provider/base_url/api_key/model/timeout
+            account_name: 账号名称（用于日志，账号池模式下传入）
         """
         super().__init__()
+        self.account_name = account_name  # 存储账号名，供日志使用
         self.base_url = base_url.rstrip('/')
         self.api_key = api_key
         self.model = model

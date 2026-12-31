@@ -1117,6 +1117,7 @@ class AnthropicProvider(AIProvider):
         feedback_manager=None,
         secondary_config: Optional[Dict[str, Any]] = None,
         timeout_retries: int = 2,
+        account_name: str = "",
     ):
         """
         Args:
@@ -1126,8 +1127,10 @@ class AnthropicProvider(AIProvider):
             timeout: 请求超时时间（秒）
             feedback_manager: 反馈管理器实例（可选）
             secondary_config: 二级模型配置字典（可选），包含 provider/base_url/api_key/model/timeout
+            account_name: 账号名称（用于日志，账号池模式下传入）
         """
         super().__init__()
+        self.account_name = account_name  # 存储账号名，供子调用日志使用
         raw_base_url = base_url
         base_url = normalize_base_url(base_url)
         if isinstance(raw_base_url, str) and raw_base_url.strip() and raw_base_url != base_url:
@@ -2109,10 +2112,12 @@ class AnthropicProvider(AIProvider):
             log_subcall_timing(
                 subcall, model, int((time.time() - started) * 1000), False,
                 type(e).__name__, exception_chain_summary(e),
+                account_name=self.account_name,
             )
             raise
 
-        log_subcall_timing(subcall, model, int((time.time() - started) * 1000), True)
+        log_subcall_timing(subcall, model, int((time.time() - started) * 1000), True,
+                          account_name=self.account_name)
         return text
 
     def _call_relevance_subcall(
