@@ -163,7 +163,7 @@ class PooledProvider(AIProvider):
             providers: 主池账号名 -> 底层 Provider 实例
             primary_model: 主池默认模型名（日志用）
             secondary_model: 二级模型名（子调用用，仅供外部 getattr 兼容）
-            subcall_pool: 子调用账号池实例（未配置 ai.secondary_account_pool 时为 None）
+            subcall_pool: 子调用账号池实例（未配置 ai.account_pool.secondary 时为 None）
             subcall_providers: 子调用池账号名 -> 底层 Provider 实例
         """
         super().__init__()
@@ -208,7 +208,7 @@ class PooledProvider(AIProvider):
             feedback_manager: 反馈管理器（AnthropicProvider 用）
             on_alert: 账号池告警回调
             rng / clock: 单测注入（加权随机与时间源）
-            subcall_pool_raw: 子调用账号池配置（ai.secondary_account_pool，可选）
+            subcall_pool_raw: 子调用账号池配置（ai.account_pool.secondary，可选）
             subcall_defaults: 子调用账号条目缺省时继承的 {provider, model, base_url, api_key}
         """
         from ai_assistant.core.account_pool import AccountPool as _AccountPool
@@ -595,7 +595,7 @@ class PooledProvider(AIProvider):
             logger.warning(f"账号池健康检查失败: name={account.config.name}")
         return healthy
 
-    # ----- 子调用账号池（ai.secondary_account_pool） -----
+    # ----- 子调用账号池（ai.account_pool.secondary） -----
 
     def _run_subcall_pool(
         self,

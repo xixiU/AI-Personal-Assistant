@@ -2501,12 +2501,18 @@ class AIAssistant:
         return load_account_pool_config(getattr(self.config, "ai_account_pool", None))
 
     def _secondary_account_pool_raw_config(self):
-        """读取子调用账号池原始配置（ai.secondary_account_pool）；未配置返回 None"""
-        raw = getattr(self.config, "ai_secondary_account_pool", None)
-        if isinstance(raw, dict) and (raw.get("primary") or raw.get("fallback")):
-            return raw
-        if raw is not None:
-            logger.warning("ai.secondary_account_pool 配置为空或格式非法，已忽略，子调用沿用原逻辑")
+        """读取子调用账号池原始配置（ai.account_pool.secondary）；未配置返回 None
+
+        同时兼容环境变量 AI_ACCOUNT_POOL_JSON 传入的整份账号池配置中的 secondary 段。
+        """
+        raw = self._account_pool_raw_config() or getattr(self.config, "ai_account_pool", None)
+        if not isinstance(raw, dict):
+            return None
+        sub_raw = raw.get("secondary")
+        if isinstance(sub_raw, dict) and (sub_raw.get("primary") or sub_raw.get("fallback")):
+            return sub_raw
+        if sub_raw is not None:
+            logger.warning("ai.account_pool.secondary 配置为空或格式非法，已忽略，子调用沿用原逻辑")
         return None
 
     def _maybe_wrap_account_pool(self, secondary_config: dict):
@@ -2515,18 +2521,13 @@ class AIAssistant:
         （多账号健康追踪 + 加权选择 + 失败切换 + 自动降级）。
 
         - 账号条目留空 provider/model/base_url 时继承 ai.primary（仅当 primary 显式配置）；
-        - 子调用账号池（ai.secondary_account_pool）可选：配了就启用独立子调用池，
+        - 子调用账号池（ai.account_pool.secondary）可选：配了就启用独立子调用池，
           条目留空时继承 ai.secondary（再兜底主池第一个账号）；
         - 账号池配置非法（无有效账号等）：打 ERROR 并返回 None，由调用方回退到单账号
           Provider，避免配置错误导致启动失败。
         """
         raw = self._account_pool_raw_config()
         if raw is None:
-            if getattr(self.config, "ai_secondary_account_pool", None):
-                logger.warning(
-                    "已配置 ai.secondary_account_pool 但未配置 ai.account_pool，"
-                    "子调用账号池不生效（需先启用主账号池）"
-                )
             return None
 
         defaults = {}
@@ -2573,7 +2574,7 @@ class AIAssistant:
             sub_stats = wrapped.subcall_pool_stats()
             if sub_stats:
                 logger.info(
-                    f"AI 子调用账号池已启用: primary={sub_stats['primary_total']}, "
+                    f"[secondary-pool] AI 子调用账号池已启用: primary={sub_stats['primary_total']}, "
                     f"fallback={sub_stats['fallback_total']}, "
                     f"accounts={[a['name'] for a in sub_stats['accounts']]}"
                 )

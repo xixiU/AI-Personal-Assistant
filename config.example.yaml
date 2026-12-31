@@ -108,31 +108,30 @@ ai:
   #     min_success_rate: 0.5      # 最低成功率阈值（低于时权重按比例衰减）
   #     availability_alert_threshold: 0.5  # 可用率低于该值时触发告警（走 alert.webhook）
   #
-  # ===== 子调用账号池配置（可选，高级功能）=====
-  # 子调用（关键词提取 / 文档过滤 / 安全判定 / 近期历史关联）使用独立的账号池，
-  # 与主回答解耦：子调用失败只影响子调用账号健康度，不占用主回答账号额度，
-  # 也不因主回答账号限流/欠费而导致子调用全挂（反之亦然）。
-  # 未配置时，子调用沿用原逻辑（从主账号池选第一个可用账号，共享 ai.secondary 配置）。
-  # 生效前提：已配置 ai.account_pool（主账号池）。
-  #
-  # 条目留空字段继承顺序：条目自身 > ai.secondary > 主池第一个账号。
-  # 子调用的 model/base_url/api_key 始终使用账号自身配置（不走 ai.secondary 的 model）。
-  #
-  # secondary_account_pool:
-  #   primary:  # 子调用主账号池
-  #     - name: "子调用账号-1"
-  #       provider: "anthropic"            # 可留空继承 ai.secondary.provider / ai.primary.provider
-  #       api_key: "env:SECONDARY_API_KEY"  # 支持 "env:VAR_NAME" 从环境变量读取
-  #       model: "deepseek-flash"          # 可留空继承 ai.secondary.model
-  #       base_url: "https://api.deepseek.com/anthropic"
-  #       weight: 1.0
-  #     - name: "子调用账号-2"
-  #       api_key: "sk-second-xxx"
-  #       model: "deepseek-flash"
-  #   fallback: []  # 备用子调用账号池（主池全挂时降级，格式同 primary）
-  #   health:       # 可选，留空继承 ai.account_pool.health；可单独覆盖（如更短冷却时间）
-  #     cooldown_429: 300           # 子调用 429 冷却（建议比主池短，便于快速恢复）
-  #     cooldown_quota: 86400       # 欠费/鉴权禁用时间（秒）
+  #   # ----- 子调用账号池（可选）-----
+  #   # 子调用（关键词提取 / 文档过滤 / 安全判定 / 近期历史关联）使用独立账号池，
+  #   # 与主回答解耦：子调用失败只影响 secondary 池账号健康度，不占用主回答账号额度；
+  #   # 主回答账号限流/欠费也不影响子调用（反之亦然）。
+  #   # 未配置 secondary 时：子调用沿用原逻辑（从主池选第一个可用账号，共享 ai.secondary 配置）。
+  #   #
+  #   # 字段继承顺序（条目留空时）：条目自身 > ai.secondary > 主池第一个账号
+  #   # 子调用实际模型/端点/密钥始终取所选账号自身的配置（不走 ai.secondary.model）。
+  #   #
+  #   secondary:
+  #     primary:  # 子调用主账号池
+  #       - name: "子调用账号-1"
+  #         provider: "anthropic"            # 留空继承 ai.secondary.provider
+  #         api_key: "env:SECONDARY_API_KEY"  # 支持 "env:VAR_NAME" 从环境变量读取
+  #         model: "deepseek-flash"          # 留空继承 ai.secondary.model
+  #         base_url: "https://api.deepseek.com/anthropic"  # 留空继承 ai.secondary.base_url
+  #         weight: 1.0
+  #       - name: "子调用账号-2"
+  #         api_key: "sk-second-xxx"
+  #         model: "deepseek-flash"
+  #     fallback: []  # 备用子调用账号池（主池全挂时降级，格式同 primary）
+  #     health:       # 可选，留空继承 ai.account_pool.health；可单独覆盖
+  #       cooldown_429: 300    # 子调用 429 冷却（建议比主池短，便于快速恢复）
+  #       cooldown_quota: 86400  # 欠费/鉴权禁用时间（秒）
 
 # 回复执行
 reply:
