@@ -33,6 +33,7 @@ from ai_assistant.core.ai_provider import (
     parse_doc_index_list,
     log_subcall_degraded,
     log_subcall_timing,
+    notify_subcall_error,
     resolve_subcall_timeout,
     wrap_user_data,
     detect_insufficient_answer,
@@ -2181,6 +2182,7 @@ class AnthropicProvider(AIProvider):
             )
             return result
         except Exception as e:
+            notify_subcall_error(e)
             log_subcall_degraded("keyword_extraction", f"API 调用失败，返回降级值: {self._subcall_err_detail(e)}", "", query_text[:50])
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
 
@@ -2221,6 +2223,7 @@ class AnthropicProvider(AIProvider):
                 )
             return result
         except Exception as e:
+            notify_subcall_error(e)
             # fail-open：判定链路异常不阻断正常用户
             log_subcall_degraded("prompt_safety", f"API 调用失败，放行本次请求: {self._subcall_err_detail(e)}", "", query_text[:50])
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
@@ -4425,6 +4428,7 @@ class AnthropicProvider(AIProvider):
             return not is_valid
 
         except Exception as e:
+            notify_subcall_error(e)
             # 评估失败用 log_subcall_degraded 记录，不触发 AI 失败告警
             log_subcall_degraded(
                 subcall="rag_answer_quality",
@@ -4911,6 +4915,7 @@ class AnthropicProvider(AIProvider):
                 )
             return selected_indices
         except Exception as e:
+            notify_subcall_error(e)
             log_subcall_degraded("doc_title_filter", f"API 调用失败: {self._subcall_err_detail(e)}", "", query[:50])
             return []
 

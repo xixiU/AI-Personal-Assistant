@@ -40,10 +40,19 @@ from ai_assistant.core.ai_provider import (
     PromptSafetyResult,
     classify_api_error,
     friendly_api_error_message,
+    reset_subcall_error_hook,
+    resolve_subcall_timeout,
+    set_subcall_error_hook,
 )
 
 # 账号池所有账号都不可用时返回给用户的提示
 _ALL_UNAVAILABLE_MESSAGE = "❌ AI 服务暂时不可用（所有账号均在冷却或禁用中），请稍后重试"
+
+# 子调用失败后可换账号重试的错误类型：只包含"快速失败"的账号级错误
+# （429 冷却 / 401 鉴权 / 402 欠费）。超时 / 连接失败 / 5xx 虽然也可换账号，
+# 但单次最多等 subcall_timeout（默认 20s），重试会让子调用耗时翻倍，
+# 故这类错误只降权、不换账号重试。
+_SUBCALL_RETRY_ERROR_TYPES = frozenset({"rate_limit", "quota", "auth"})
 
 # 需要同时同步给所有底层 Provider 的外部属性（main.py 注入）
 _FORWARDED_ATTRS = frozenset({
@@ -137,7 +146,7 @@ def make_webhook_alert(webhook: Optional[str]) -> Optional[Callable[[str, str], 
 
 
 class PooledProvider(AIProvider):
-    """账号池 Provider：多账号选择 + 失败切换 + 自动降级"""
+    """账号池 Provider：多账号选择 + 失败切换 + 自动降级（主回答池 + 可选子调用池）"""
 
     def __init__(
         self,
@@ -145,13 +154,17 @@ class PooledProvider(AIProvider):
         providers: Dict[str, AIProvider],
         primary_model: str = "",
         secondary_model: Optional[str] = None,
+        subcall_pool: Optional[AccountPool] = None,
+        subcall_providers: Optional[Dict[str, AIProvider]] = None,
     ) -> None:
         """
         Args:
-            pool: 账号池实例
-            providers: 账号名 -> 底层 Provider 实例
+            pool: 主回答账号池实例
+            providers: 主池账号名 -> 底层 Provider 实例
             primary_model: 主池默认模型名（日志用）
             secondary_model: 二级模型名（子调用用，仅供外部 getattr 兼容）
+            subcall_pool: 子调用账号池实例（未配置 ai.secondary_account_pool 时为 None）
+            subcall_providers: 子调用池账号名 -> 底层 Provider 实例
         """
         super().__init__()
         # 使用 object.__setattr__ 绕过本类的 __setattr__ 转发逻辑
@@ -159,6 +172,12 @@ class PooledProvider(AIProvider):
         object.__setattr__(self, "_providers", dict(providers))
         object.__setattr__(self, "_primary_model", primary_model)
         object.__setattr__(self, "_secondary_model", secondary_model)
+        object.__setattr__(self, "_subcall_pool", subcall_pool)
+        object.__setattr__(self, "_subcall_providers", dict(subcall_providers or {}))
+
+    def _has_subcall_pool(self) -> bool:
+        """是否启用了独立的子调用账号池"""
+        return self._subcall_pool is not None and bool(self._subcall_providers)
 
     # ===== 构造 =====
 
@@ -174,6 +193,8 @@ class PooledProvider(AIProvider):
         on_alert: Optional[Callable[[str, str], None]] = None,
         rng: Any = None,
         clock: Any = None,
+        subcall_pool_raw: Optional[Dict[str, Any]] = None,
+        subcall_defaults: Optional[Dict[str, Any]] = None,
     ) -> "PooledProvider":
         """
         从原始配置构造 PooledProvider（为每个账号实例化底层 Provider）。
@@ -181,12 +202,14 @@ class PooledProvider(AIProvider):
         Args:
             raw: 账号池配置（primary/fallback/health）
             defaults: 账号条目缺省时继承的 {provider, model, base_url}
-            secondary_config: 二级模型配置（子调用用，原样传给每个底层 Provider）
+            secondary_config: 二级模型配置（主回答回退/子调用超时用，原样传给每个底层 Provider）
             timeout: 请求超时（秒）
             timeout_retries: 主模型超时重试次数
             feedback_manager: 反馈管理器（AnthropicProvider 用）
             on_alert: 账号池告警回调
             rng / clock: 单测注入（加权随机与时间源）
+            subcall_pool_raw: 子调用账号池配置（ai.secondary_account_pool，可选）
+            subcall_defaults: 子调用账号条目缺省时继承的 {provider, model, base_url, api_key}
         """
         from ai_assistant.core.account_pool import AccountPool as _AccountPool
 
@@ -209,12 +232,128 @@ class PooledProvider(AIProvider):
 
         primary_model = pool._primary[0].config.model if pool._primary else ""  # noqa: SLF001
         secondary_model = (secondary_config or {}).get("model") or None
+
+        # ===== 子调用账号池（可选）=====
+        subcall_pool: Optional[AccountPool] = None
+        subcall_providers: Dict[str, AIProvider] = {}
+        if subcall_pool_raw:
+            subcall_pool, subcall_providers = cls._build_subcall_pool(
+                subcall_pool_raw=subcall_pool_raw,
+                main_raw=raw,
+                main_pool=pool,
+                subcall_defaults=subcall_defaults,
+                secondary_config=secondary_config,
+                timeout=timeout,
+                feedback_manager=feedback_manager,
+                on_alert=on_alert,
+                rng=rng,
+                clock=clock,
+            )
+            if subcall_pool is not None and subcall_pool._primary:  # noqa: SLF001
+                secondary_model = subcall_pool._primary[0].config.model  # noqa: SLF001
+
         logger.info(
             f"PooledProvider 初始化: primary={len(pool._primary)}, fallback={len(pool._fallback)}, "  # noqa: SLF001
             f"accounts={pool.account_names()}, primary_model={primary_model}, "
             f"cooldown_429={pool.health.cooldown_429}s, cooldown_quota={pool.health.cooldown_quota}s"
         )
-        return cls(pool, providers, primary_model=primary_model, secondary_model=secondary_model)
+        if subcall_pool is not None:
+            logger.info(
+                f"[secondary-pool] 子调用账号池已启用: primary={len(subcall_pool._primary)}, "  # noqa: SLF001
+                f"fallback={len(subcall_pool._fallback)}, accounts={subcall_pool.account_names()}, "  # noqa: SLF001
+                f"cooldown_429={subcall_pool.health.cooldown_429}s, "
+                f"cooldown_quota={subcall_pool.health.cooldown_quota}s, "
+                f"secondary_model={secondary_model}"
+            )
+        return cls(
+            pool,
+            providers,
+            primary_model=primary_model,
+            secondary_model=secondary_model,
+            subcall_pool=subcall_pool,
+            subcall_providers=subcall_providers,
+        )
+
+    @classmethod
+    def _build_subcall_pool(
+        cls,
+        subcall_pool_raw: Dict[str, Any],
+        main_raw: Dict[str, Any],
+        main_pool: AccountPool,
+        subcall_defaults: Optional[Dict[str, Any]],
+        secondary_config: Optional[Dict[str, Any]],
+        timeout: int,
+        feedback_manager: Any,
+        on_alert: Optional[Callable[[str, str], None]],
+        rng: Any,
+        clock: Any,
+    ) -> Tuple[Optional[AccountPool], Dict[str, AIProvider]]:
+        """
+        构造子调用账号池及对应底层 Provider。
+
+        - defaults 继承顺序：账号条目自身 > subcall_defaults（ai.secondary / ai.primary）
+          > 主池第一个账号；
+        - health 配置：主池 health 作为默认值，子调用池 health 覆盖同名项；
+        - 子调用账号的 provider 只用于子调用：传给底层 Provider 的 secondary_config
+          只保留 subcall_timeout（不带 model），强制走账号自身配置；
+        - 配置非法（无有效账号等）只打 ERROR 并返回 (None, {})，不影响主池启动。
+
+        Returns:
+            (子调用账号池, 子调用账号名 -> 底层 Provider)；失败时返回 (None, {})
+        """
+        defaults = dict(subcall_defaults or {})
+        first_main = (
+            main_pool._primary[0] if main_pool._primary  # noqa: SLF001
+            else (main_pool._fallback[0] if main_pool._fallback else None)  # noqa: SLF001
+        )
+        if first_main is not None:
+            for key in ("provider", "model", "base_url", "api_key"):
+                if not defaults.get(key):
+                    defaults[key] = getattr(first_main.config, key)
+
+        try:
+            merged_raw: Dict[str, Any] = dict(subcall_pool_raw)
+            main_health = main_raw.get("health") if isinstance(main_raw, dict) else None
+            sub_health = subcall_pool_raw.get("health")
+            if isinstance(main_health, dict) or isinstance(sub_health, dict):
+                merged_raw["health"] = {
+                    **(main_health if isinstance(main_health, dict) else {}),
+                    **(sub_health if isinstance(sub_health, dict) else {}),
+                }
+
+            pool_kwargs: Dict[str, Any] = {"defaults": defaults, "on_alert": on_alert}
+            if rng is not None:
+                pool_kwargs["rng"] = rng
+            if clock is not None:
+                pool_kwargs["clock"] = clock
+            subcall_pool = AccountPool.from_config(merged_raw, **pool_kwargs)
+
+            # 子调用账号的底层 Provider：secondary_config 只带 subcall_timeout，
+            # 不带 model，确保子调用走账号自身配置的 model/base_url/api_key。
+            subcall_timeout = resolve_subcall_timeout(secondary_config)
+            subcall_secondary_cfg: Dict[str, Any] = {"subcall_timeout": subcall_timeout}
+            # 子调用 Provider 的 timeout 仅作为兜底（子调用实际按 subcall_timeout 限时）
+            sec_timeout_raw = (secondary_config or {}).get("timeout")
+            try:
+                subcall_provider_timeout = int(sec_timeout_raw) if sec_timeout_raw else int(timeout)
+            except (TypeError, ValueError):
+                subcall_provider_timeout = int(timeout)
+
+            subcall_providers: Dict[str, AIProvider] = {}
+            for account in subcall_pool._all_accounts():  # noqa: SLF001
+                subcall_providers[account.config.name] = cls._build_provider(
+                    account,
+                    secondary_config=subcall_secondary_cfg,
+                    timeout=subcall_provider_timeout,
+                    timeout_retries=0,
+                    feedback_manager=feedback_manager,
+                )
+            return subcall_pool, subcall_providers
+        except Exception as e:
+            logger.error(
+                f"[secondary-pool] 子调用账号池初始化失败，回退到主账号池子调用: {type(e).__name__}: {e}"
+            )
+            return None, {}
 
     @staticmethod
     def _build_provider(
@@ -456,7 +595,105 @@ class PooledProvider(AIProvider):
             logger.warning(f"账号池健康检查失败: name={account.config.name}")
         return healthy
 
+    # ----- 子调用账号池（ai.secondary_account_pool） -----
+
+    def _run_subcall_pool(
+        self,
+        subcall: str,
+        call: Callable[[AIProvider], Any],
+        fallback: Callable[[], Any],
+    ) -> Any:
+        """
+        从子调用账号池选账号执行子调用，失败按错误类型记录健康度。
+
+        策略：
+        - 成功 → record_success，返回结果；
+        - 账号级快速失败错误（429/401/402/403）→ 记录失败（冷却/禁用）并换下一个账号重试；
+        - 超时/连接/5xx → 记录失败（降权，不禁用），不换账号重试（子调用超时预算小），
+          返回 Provider 降级值或原样上抛异常；
+        - 其他错误（解析失败等，与账号无关）→ 不记录健康度，返回降级值或原样上抛；
+        - 池中无可用账号 → 返回 fallback 降级值。
+
+        底层 Provider 可能吞掉异常返回降级值（如 extract_keywords），因此用
+        ContextVar 钩子捕获真实异常类型，据此记录健康度并决定是否换账号重试。
+        """
+        excluded: Set[str] = set()
+        last_outcome: Optional[Tuple[bool, Any]] = None  # (是否异常, 异常或降级结果)
+        pool = self._subcall_pool
+        providers = self._subcall_providers
+        assert pool is not None  # 调用方已保证 _has_subcall_pool()
+
+        while True:
+            account = pool.select(exclude=excluded)
+            if account is None:
+                break
+            provider = providers.get(account.config.name)
+            if provider is None:
+                excluded.add(account.config.name)
+                continue
+
+            logger.info(
+                f"[secondary-pool] 子调用选择账号: subcall={subcall}, name={account.config.name}, "
+                f"pool={account.config.pool}, provider={account.config.provider}, "
+                f"model={account.config.model}, weight={account.weight:.2f}, "
+                f"success_rate={account.success_rate():.2f}, degraded={pool.is_degraded()}"
+            )
+
+            reported: List[BaseException] = []
+            token = set_subcall_error_hook(reported.append)
+            result: Any = None
+            raised: Optional[BaseException] = None
+            try:
+                result = call(provider)
+            except Exception as e:
+                raised = e
+            finally:
+                reset_subcall_error_hook(token)
+
+            error: Optional[BaseException] = raised or (reported[-1] if reported else None)
+            if error is None:
+                pool.record_success(account)
+                return result
+
+            error_type = classify_exception(error)
+            if error_type in RETRYABLE_ERROR_TYPES:
+                pool.record_failure(account, error_type)
+            logger.warning(
+                f"[secondary-pool] 子调用失败: subcall={subcall}, name={account.config.name}, "
+                f"pool={account.config.pool}, error={type(error).__name__}, "
+                f"classified={error_type}, degraded={pool.is_degraded()}"
+            )
+            last_outcome = (raised is not None, raised if raised is not None else result)
+
+            if error_type in _SUBCALL_RETRY_ERROR_TYPES:
+                excluded.add(account.config.name)
+                logger.warning(
+                    f"[secondary-pool] 子调用账号不可用，切换账号重试: subcall={subcall}, "
+                    f"name={account.config.name}, error={error_type}"
+                )
+                continue
+
+            # 非账号级快速失败错误：不换账号（避免子调用超时翻倍），直接返回/上抛
+            if raised is not None:
+                raise raised
+            return result
+
+        # 没有可用账号（或全部尝试失败）
+        if last_outcome is not None:
+            was_raised, outcome = last_outcome
+            if was_raised:
+                raise outcome
+            return outcome
+        logger.warning(f"[secondary-pool] 子调用账号池无可用账号（全部处于冷却/禁用状态）: subcall={subcall}")
+        return fallback()
+
     def extract_keywords(self, query_text: str) -> KeywordExtractionResult:
+        if self._has_subcall_pool():
+            return self._run_subcall_pool(
+                "extract_keywords",
+                lambda p: p.extract_keywords(query_text),
+                lambda: KeywordExtractionResult(keywords=[], is_generic_tech=False),
+            )
         selected = self._active_provider()
         if selected is None:
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
@@ -476,6 +713,12 @@ class PooledProvider(AIProvider):
             raise
 
     def classify_prompt_safety(self, query_text: str) -> PromptSafetyResult:
+        if self._has_subcall_pool():
+            return self._run_subcall_pool(
+                "classify_prompt_safety",
+                lambda p: p.classify_prompt_safety(query_text),
+                lambda: PromptSafetyResult(is_attack=False, attack_type="none", reason=""),
+            )
         selected = self._active_provider()
         if selected is None:
             return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
@@ -497,6 +740,12 @@ class PooledProvider(AIProvider):
     def filter_docs_by_relevance(
         self, query: str, candidates: List[Dict[str, Any]], max_docs: int = 3
     ) -> List[int]:
+        if self._has_subcall_pool():
+            return self._run_subcall_pool(
+                "filter_docs_by_relevance",
+                lambda p: p.filter_docs_by_relevance(query, candidates, max_docs=max_docs),
+                lambda: [],
+            )
         selected = self._active_provider()
         if selected is None:
             return []
@@ -521,6 +770,14 @@ class PooledProvider(AIProvider):
         messages: List[Dict[str, Any]],
         model: Optional[str] = None,
     ) -> str:
+        if self._has_subcall_pool():
+            # 子调用池模式下由所选中账号自己的 model 决定模型，忽略调用方传入的
+            # secondary_model（它来自子调用池第一个账号，换账号后可能不匹配）。
+            return self._run_subcall_pool(
+                "recent_history_relevance",
+                lambda p: p._call_relevance_subcall(system_prompt, messages, model=None),  # noqa: SLF001
+                lambda: '{"related": []}',
+            )
         selected = self._active_provider()
         if selected is None:
             return '{"related": []}'
@@ -548,10 +805,31 @@ class PooledProvider(AIProvider):
         model: Optional[str] = None,
     ) -> str:
         """转发子调用（AnthropicProvider 专有，工单字段提取等场景直接调用）"""
+        if self._has_subcall_pool():
+            return self._run_subcall_pool(
+                subcall,
+                lambda p: self._invoke_provider_subcall(
+                    p, system_prompt, messages, max_tokens, subcall, None
+                ),
+                lambda: "",
+            )
         selected = self._active_provider()
         if selected is None:
             raise RuntimeError("账号池无可用账号")
         provider = selected[1]
+        return self._invoke_provider_subcall(
+            provider, system_prompt, messages, max_tokens, subcall, model
+        )
+
+    @staticmethod
+    def _invoke_provider_subcall(
+        provider: AIProvider,
+        system_prompt: str,
+        messages: List[Dict[str, Any]],
+        max_tokens: int,
+        subcall: str,
+        model: Optional[str],
+    ) -> str:
         method = getattr(provider, "_call_subcall", None)
         if method is None:
             raise AttributeError(f"{type(provider).__name__} 不支持 _call_subcall")
@@ -568,6 +846,13 @@ class PooledProvider(AIProvider):
     def account_pool_stats(self) -> Dict[str, Any]:
         """账号池状态快照（供监控/运维接口使用）"""
         return self._pool.stats()
+
+    def subcall_pool_stats(self) -> Optional[Dict[str, Any]]:
+        """子调用账号池状态快照；未启用子调用池时返回 None"""
+        if not self._has_subcall_pool():
+            return None
+        assert self._subcall_pool is not None
+        return self._subcall_pool.stats()
 
     def record_internal_failure(self, account_name: str, error_type: str) -> None:
         """供外部（如子调用）按账号名手动记录失败（可选扩展点）"""

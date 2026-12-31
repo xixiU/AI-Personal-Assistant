@@ -286,11 +286,11 @@ stats = ai_provider.account_pool_stats()
 - ✅ **配置互斥检测**：同时配置 `ai.primary` 和 `ai.account_pool` 时，`account_pool` 优先
 - ✅ **ai.primary 作为缺省值**：账号条目留空 provider/model/base_url 时继承 `ai.primary`
 
-### 6.2 二级模型
+### 6.2 二级模型与子调用
 
 - 账号池只管理**主回答的账号切换**（主模型池）
-- **二级模型**（`ai.secondary`）仍走原有逻辑：子调用专用，不参与账号池
-- 每个底层 Provider 都配置了相同的 `secondary_config`
+- **二级模型**（`ai.secondary`）仍走原有逻辑：每个底层 Provider 都配置了相同的 `secondary_config`
+- **子调用账号池**（`ai.secondary_account_pool`）：可选功能，为子调用配置独立账号池（详见下文"子调用账号池"章节）
 
 ### 6.3 账号密钥安全
 
@@ -312,27 +312,266 @@ stats = ai_provider.account_pool_stats()
 
 ---
 
-## 七、已知问题与待优化
+## 七、子调用账号池（secondary_account_pool）
 
-### 7.1 当前限制
+### 7.1 功能概述
 
-1. **子调用不走账号池**：
-   - `extract_keywords` / `classify_prompt_safety` / `filter_docs_by_relevance` 等子调用
-     选用第一个可用账号，不按健康度轮询
-   - 原因：子调用频繁、超时预算小（20s），失败不应切换账号（会超预算）
-   - 未来可扩展：给子调用单独配一个"子调用账号池"
+**背景**：原架构中，子调用（关键词提取 / 文档过滤 / 安全判定 / 近期历史关联）使用 `_active_provider()` 选择第一个可用账号，所有账号共享 `ai.secondary` 配置，子调用失败不记录健康度、不切换账号重试。
 
-2. **无运行时动态管理**：
+**新功能**：`ai.secondary_account_pool` 为子调用配置独立账号池，实现：
+- ✅ 子调用与主回答解耦：子调用失败只影响子调用池健康度，不占用主回答账号额度
+- ✅ 失败自动切换：429/401/402 快速失败错误换账号重试
+- ✅ 健康度追踪：子调用失败记录到子调用池，账号冷却/禁用/降权
+- ✅ 向后兼容：未配置时子调用沿用原逻辑（从主池选第一个可用账号）
+
+### 7.2 配置格式
+
+```yaml
+ai:
+  account_pool:
+    primary:  # 主账号池（必需，子调用池的前置条件）
+      - name: "主账号-1"
+        # ...
+
+  secondary_account_pool:  # 子调用账号池（可选）
+    primary:
+      - name: "子调用账号-1"
+        provider: "anthropic"            # 可留空继承 ai.secondary.provider
+        api_key: "env:SECONDARY_API_KEY"  # 支持 "env:VAR_NAME"
+        model: "deepseek-flash"          # 可留空继承 ai.secondary.model
+        base_url: "https://api.deepseek.com/anthropic"
+        weight: 1.0
+      - name: "子调用账号-2"
+        api_key: "sk-second-xxx"
+        model: "deepseek-flash"
+        # provider/base_url 留空，继承 ai.secondary 或主池第一个账号
+    fallback: []  # 备用池（可选）
+    health:       # 健康度配置（可选，留空继承主池 health）
+      cooldown_429: 300           # 子调用 429 冷却（建议比主池短）
+      cooldown_quota: 86400       # 欠费/鉴权禁用时间
+
+  secondary:  # 二级模型配置（作为子调用池 defaults）
+    model: "deepseek-flash"
+    provider: "anthropic"
+    base_url: "https://api.deepseek.com/anthropic"
+    api_key: ""  # 留空时各账号使用自己的 api_key
+```
+
+**生效前提**：必须先配置 `ai.account_pool`（主账号池）。
+
+### 7.3 配置继承规则（defaults）
+
+子调用池账号条目的字段继承顺序（从高到低优先级）：
+
+1. **账号条目自身**：显式配置的字段优先
+2. **ai.secondary**：`ai.secondary` 段的配置（provider / model / base_url / api_key）
+3. **主池第一个账号**：主池 primary[0] 的配置（兜底）
+
+**示例**：
+
+```yaml
+ai:
+  account_pool:
+    primary:
+      - name: "主账号-1"
+        provider: "anthropic"
+        model: "claude-sonnet-4"
+        base_url: "https://api.anthropic.com"
+        api_key: "sk-main-xxx"
+
+  secondary_account_pool:
+    primary:
+      - name: "子调用账号-1"
+        model: "deepseek-flash"
+        # provider 留空 → 继承 ai.secondary.provider（anthropic）
+        # base_url 留空 → 继承 ai.secondary.base_url（https://api.deepseek.com/anthropic）
+        # api_key 留空 → 继承 主池第一个账号的 api_key（sk-main-xxx，作为兜底）
+
+  secondary:
+    provider: "anthropic"
+    base_url: "https://api.deepseek.com/anthropic"
+    model: "default-model"  # 子调用账号-1 显式配置了 model，不继承此项
+```
+
+**继承结果**：子调用账号-1 实际配置为 `{provider: "anthropic", model: "deepseek-flash", base_url: "https://api.deepseek.com/anthropic", api_key: "sk-main-xxx"}`
+
+### 7.4 健康度追踪与重试策略
+
+#### 7.4.1 健康度追踪
+
+子调用池独立维护账号健康状态（与主池互不影响）：
+
+| 错误类型 | 状态变化 | 冷却时间 |
+|---------|---------|---------|
+| **429 限流** | COOLING | `health.cooldown_429`（默认 300s） |
+| **401/403 鉴权/欠费** | DISABLED | `health.cooldown_quota`（默认 24h） |
+| **超时/连接/5xx** | 降低动态权重 | 无冷却（逐步恢复） |
+| **解析失败/其他** | 无状态变化 | - |
+
+**health 配置继承**：
+- 子调用池的 `health` 段留空时，继承主池的 `health` 配置
+- 子调用池的 `health` 段部分字段留空时，只覆盖显式配置的字段，其余继承主池
+
+#### 7.4.2 重试策略
+
+子调用失败后是否换账号重试：
+
+| 错误类型 | 换账号重试 | 原因 |
+|---------|-----------|------|
+| **429/401/402/403** | ✅ 是 | 快速失败，切换账号立即可用 |
+| **超时/连接/5xx** | ❌ 否 | 重试会让子调用超时翻倍（默认 20s）|
+| **解析失败/其他** | ❌ 否 | 与账号无关，换账号无意义 |
+
+**设计考量**：
+- 子调用超时预算小（默认 20s），重试会让耗时翻倍
+- 只对快速失败的账号级错误（429/401/402）换账号，避免总耗时超预算
+- 超时/5xx 虽然降权但不换账号，保留健康度追踪能力
+
+### 7.5 执行流程
+
+```
+子调用入口（extract_keywords / classify_prompt_safety / filter_docs_by_relevance / _call_relevance_subcall）
+  ↓
+判断是否启用子调用池？
+  ├─ 是 → _run_subcall_pool()
+  │   ├─ 从子调用池选择账号（select，exclude 已失败账号）
+  │   ├─ 安装 ContextVar 钩子（捕获底层 Provider 降级时的真实异常）
+  │   ├─ 调用底层 Provider 的子调用方法
+  │   ├─ 成功 → record_success，返回结果
+  │   ├─ 失败 → classify_exception 分类错误
+  │   │   ├─ 429/401/402 → record_failure（冷却/禁用），exclude 当前账号，重试下一个
+  │   │   ├─ 超时/5xx → record_failure（降权），不换账号，返回降级值或上抛
+  │   │   └─ 其他 → 不记录健康度，返回降级值或上抛
+  │   └─ 无可用账号 → 返回 fallback 降级值
+  └─ 否 → _active_provider()（原逻辑：从主池选第一个可用账号）
+```
+
+### 7.6 ContextVar 钩子机制
+
+**问题**：底层 Provider（AnthropicProvider / OpenAIProvider）的子调用方法内部吞掉异常、返回降级值（fail-open），PooledProvider 无法知道真实异常类型，无法记录健康度。
+
+**解决方案**：通过 ContextVar 钩子上报真实异常。
+
+**实现**：
+1. `PooledProvider._run_subcall_pool()` 安装钩子：`token = set_subcall_error_hook(reported.append)`
+2. 底层 Provider 子调用失败降级处调用：`notify_subcall_error(e)`
+3. 钩子把异常写入 `reported` 列表
+4. `PooledProvider` 读取 `reported[-1]` 获取真实异常，classify_exception 后记录健康度
+5. 还原钩子：`reset_subcall_error_hook(token)`
+
+**ContextVar 优势**：
+- Provider 是并发单例（被线程池并发调用）
+- ContextVar 按线程隔离，避免并发请求间串号
+- 钩子未安装时 `notify_subcall_error` 无操作（向后兼容）
+
+**修改点**：
+- `ai_provider.py`：新增 `set_subcall_error_hook` / `reset_subcall_error_hook` / `notify_subcall_error`
+- `anthropic_provider.py`：4 处子调用降级分支调用 `notify_subcall_error(e)`
+- `openai_provider.py`：3 处子调用降级分支调用 `notify_subcall_error(e)`
+
+### 7.7 日志关键字
+
+#### 初始化日志
+
+```
+INFO  PooledProvider 初始化: primary=5, fallback=0, accounts=['主账号-1', ...], ...
+INFO  [secondary-pool] 子调用账号池已启用: primary=2, fallback=0, accounts=['子调用账号-1', '子调用账号-2'], ...
+```
+
+#### 子调用执行日志
+
+```
+INFO  [secondary-pool] 子调用选择账号: subcall=extract_keywords, name=子调用账号-1, pool=primary, 
+      provider=anthropic, model=deepseek-flash, weight=1.00, success_rate=0.95, degraded=False
+```
+
+#### 子调用失败日志
+
+```
+WARNING [secondary-pool] 子调用失败: subcall=extract_keywords, name=子调用账号-1, pool=primary, 
+        error=APIStatusError, classified=rate_limit, degraded=False
+WARNING [secondary-pool] 子调用账号不可用，切换账号重试: subcall=extract_keywords, name=子调用账号-1, error=rate_limit
+```
+
+#### 无可用账号日志
+
+```
+WARNING [secondary-pool] 子调用账号池无可用账号（全部处于冷却/禁用状态）: subcall=extract_keywords
+```
+
+**日志前缀**：
+- 所有子调用池日志统一以 `[secondary-pool]` 开头，与主池日志（`账号池选择账号` / `账号池调用失败`）区分
+- 初始化：`[secondary-pool] 子调用账号池已启用`
+- 执行：`[secondary-pool] 子调用选择账号` / `[secondary-pool] 子调用失败` / `[secondary-pool] 子调用账号不可用`
+- 状态：`[secondary-pool] 子调用账号池无可用账号`
+
+### 7.8 监控接口
+
+```python
+# 主池状态
+stats = provider.account_pool_stats()
+
+# 子调用池状态（未启用时返回 None）
+sub_stats = provider.subcall_pool_stats()
+# {
+#   "primary_total": 2,
+#   "fallback_total": 0,
+#   "usable": 2,
+#   "degraded": False,
+#   "accounts": [
+#     {"name": "子调用账号-1", "state": "available", "pool": "primary", ...},
+#     {"name": "子调用账号-2", "state": "available", "pool": "primary", ...},
+#   ]
+# }
+```
+
+### 7.9 使用场景
+
+**适用场景**：
+- 子调用频繁，主回答账号限流风险高 → 子调用用独立账号池，避免互相影响
+- 子调用成本低（如 DeepSeek），主回答成本高（如 Claude Opus）→ 分开计费
+- 子调用稳定性要求高 → 子调用池配置更短的冷却时间，快速恢复
+- 多租户场景 → 不同租户的子调用走不同账号池，实现隔离
+
+**不适用场景**：
+- 账号数量少（< 2 个）→ 配置主池即可，子调用池无意义
+- 子调用频率低（< 10 次/分钟）→ 共享主池账号即可，不需要独立池
+- 预算紧张 → 子调用池需要额外账号，增加成本
+
+### 7.10 失败兜底（fail-open 兼容）
+
+子调用池的账号选择/健康度追踪不改变子调用本身的 fail-open 语义——失败仍按原方式降级、主流程照常继续：
+
+- `extract_keywords` 失败 → 返回 `KeywordExtractionResult(keywords=[], is_generic_tech=False)`（无关键词，不跳过检索）
+- `classify_prompt_safety` 失败 → 返回 `PromptSafetyResult(is_attack=False, ...)`（放行本次请求）
+- `filter_docs_by_relevance` 失败 → 返回 `[]`（由调用方降级为融合排序）
+- `_call_relevance_subcall` 失败 → 返回 `'{"related": []}'`（无关联历史）
+- 账号池全部不可用 → 返回与"无可用账号"相同的降级值，不抛异常
+- 底层 Provider 内部吞掉异常并返回降级值时，通过 ContextVar 钩子补报真实异常，仅用于健康度记录，不改变返回值
+
+### 7.11 向后兼容
+
+- ✅ **未配置时行为不变**：子调用沿用原逻辑（从主池选第一个可用账号，共享 `ai.secondary` 配置）
+- ✅ **配置错误不影响主池**：子调用池初始化失败只打 ERROR 日志，主池正常启动
+- ✅ **主池未启用时忽略**：只配置 `ai.secondary_account_pool` 而不配置 `ai.account_pool` 时，打 WARNING 并忽略子调用池配置
+
+---
+
+## 八、已知问题与待优化
+
+### 8.1 当前限制
+
+1. **无运行时动态管理**：
    - 账号池构造后账号列表固定，不支持运行时添加/删除账号
    - 需要添加账号 → 修改配置 → 重启进程
    - 未来可扩展：实现 `/api/admin/account_pool/add` 等管理接口
 
-3. **无持久化**：
+2. **无持久化**：
    - 账号健康状态（权重、成功率、冷却期）存在内存，进程重启后丢失
    - 重启后所有账号恢复初始状态（ACTIVE，weight = 配置值）
    - 未来可扩展：定期落盘到 SQLite 或 Redis
 
-### 7.2 待优化
+### 8.2 待优化
 
 1. **成本优化**：
    - 根据账号单价和剩余额度智能分配（便宜账号优先用完）
@@ -348,9 +587,9 @@ stats = ai_provider.account_pool_stats()
 
 ---
 
-## 八、测试建议
+## 九、测试建议
 
-### 8.1 功能测试
+### 9.1 功能测试
 
 1. **正常轮询**：
    - 配置 2 个主账号，权重 1:3，观察日志，验证选中概率符合权重比例
@@ -369,14 +608,23 @@ stats = ai_provider.account_pool_stats()
 5. **失败重试**：
    - 单个账号失败，观察自动切换下一个账号重试（每个账号最多一次）
 
-### 8.2 压力测试
+6. **子调用账号池**：
+   - 配置 `ai.secondary_account_pool`，观察启动日志 `[secondary-pool] 子调用账号池已启用`
+   - 子调用日志出现 `[secondary-pool] 子调用选择账号`，账号名/池名来自子调用池而非主池
+   - 子调用账号 429：观察 `[secondary-pool] 子调用失败 ... classified=rate_limit` 后自动换下一个子调用账号
+   - 子调用账号 401/402：观察该账号进入 disabled，且后续子调用不再选它
+   - 子调用超时/5xx：观察 `[secondary-pool] 子调用失败 ... classified=timeout`，账号降权但不禁用，且不换账号重试
+   - 子调用失败时主流程仍正常降级（关键词为空、安全判定放行、标题过滤为空列表），不抛异常中断主回答
+   - 未配置 `ai.secondary_account_pool` 时，子调用日志仍为原逻辑（无 `[secondary-pool]` 前缀）
+
+### 9.2 压力测试
 
 - 并发 10 线程、持续 1 小时，观察：
   - 账号状态一致性（无竞态条件）
   - 权重动态调整是否合理
   - 内存占用是否稳定
 
-### 8.3 配置测试
+### 9.3 配置测试
 
 - 测试各种配置错误场景：
   - 账号池配置为空 → 回退到单账号 Provider
@@ -385,7 +633,7 @@ stats = ai_provider.account_pool_stats()
 
 ---
 
-## 九、文档更新
+## 十、文档更新
 
 - ✅ `config.example.yaml`：添加账号池配置示例（注释块）
 - ✅ `docs/implementation/account_pool_implementation.md`：本文档
@@ -393,7 +641,7 @@ stats = ai_provider.account_pool_stats()
 
 ---
 
-## 十、相关 Commit
+## 十一、相关 Commit
 
 **预期 commit 信息**：
 ```
@@ -407,6 +655,22 @@ feat: AI Provider 账号池（多账号高可用）
 - 配置示例：config.example.yaml 添加账号池配置说明
 
 功能：
+- 429 限流 → 账号冷却 10 分钟，自动切换其他账号
+- 402/403 欠费 → 账号禁用 24 小时
+- 主池全挂 → 自动降级到备池（fallback）
+- 失败自动重试（每个账号最多一次）
+- 账号按健康度加权选择（动态权重 × 成功率）
+- 完全向后兼容（未配置账号池时走原有单账号 Provider）
+
+feat: 子调用账号池（secondary_account_pool）
+
+- 配置：ai.secondary_account_pool.primary/fallback/health
+- 子调用（关键词提取/文档过滤/安全判定/近期历史关联）使用独立账号池
+- 失败重试：429/401/402 快速失败换账号重试，超时/5xx 只降权不重试
+- 健康度追踪：子调用失败记录到子调用池，不影响主池
+- ContextVar 钩子：底层 Provider 通过 notify_subcall_error 上报真实异常
+- 完全向后兼容（未配置时子调用沿用原逻辑）
+```
 - 429 限流 → 账号冷却 10 分钟，自动切换其他账号
 - 402/403 欠费 → 账号禁用 24 小时
 - 主池全挂 → 自动降级到备池（fallback）

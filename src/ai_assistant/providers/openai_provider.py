@@ -30,6 +30,7 @@ from ai_assistant.core.ai_provider import (
     wrap_user_data,
     parse_doc_index_list,
     log_subcall_degraded,
+    notify_subcall_error,
     resolve_subcall_timeout,
     flatten_message_text,
     extract_first_json_object,
@@ -649,6 +650,7 @@ class OpenAIProvider(AIProvider):
             )
             return result
         except Exception as e:
+            notify_subcall_error(e)
             logger.warning(f"OpenAI 关键词提取失败，返回降级值: {e}")
             return KeywordExtractionResult(keywords=[], is_generic_tech=False)
 
@@ -754,6 +756,7 @@ class OpenAIProvider(AIProvider):
                     logger.debug(f"JSON mode 安全判定失败，降级为普通模式: {e}")
                     continue
                 logger.warning(f"OpenAI 安全判定失败，放行本次请求: {e}")
+                notify_subcall_error(e)
                 return PromptSafetyResult(is_attack=False, attack_type="none", reason="")
 
     def filter_docs_by_relevance(self, query: str, candidates: List[Dict[str, Any]], max_docs: int = 3) -> List[int]:
@@ -809,5 +812,6 @@ class OpenAIProvider(AIProvider):
                 )
             return selected_indices
         except Exception as e:
+            notify_subcall_error(e)
             logger.warning(f"OpenAI 标题过滤失败: {e}")
             return []

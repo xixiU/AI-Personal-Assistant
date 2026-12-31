@@ -466,6 +466,35 @@ def resolve_subcall_timeout(secondary_config: Optional[Dict[str, Any]]) -> float
     return value if value > 0 else float(DEFAULT_SUBCALL_TIMEOUT)
 
 
+# 子调用失败上报钩子（ContextVar）：底层 Provider 的子调用方法内部吞掉异常、返回降级值时，
+# 通过 notify_subcall_error(e) 上报真实错误类型，供 PooledProvider 记录子调用账号健康度/切换账号。
+# Provider 是并发单例，用 ContextVar 而非实例属性，避免并发线程间串号（同 trace_id 思路）。
+_subcall_error_hook: contextvars.ContextVar[Optional[Callable[[BaseException], None]]] = (
+    contextvars.ContextVar("subcall_error_hook", default=None)
+)
+
+
+def set_subcall_error_hook(hook: Optional[Callable[[BaseException], None]]) -> contextvars.Token:
+    """安装子调用失败上报钩子，返回 token 供 reset_subcall_error_hook 还原。"""
+    return _subcall_error_hook.set(hook)
+
+
+def reset_subcall_error_hook(token: contextvars.Token) -> None:
+    """还原子调用失败上报钩子。"""
+    _subcall_error_hook.reset(token)
+
+
+def notify_subcall_error(error: BaseException) -> None:
+    """子调用失败时由底层 Provider 调用；未安装钩子（非账号池子调用）时无操作。"""
+    hook = _subcall_error_hook.get()
+    if hook is None:
+        return
+    try:
+        hook(error)
+    except Exception as e:  # 钩子异常绝不能影响子调用降级路径
+        logger.warning(f"子调用失败上报钩子异常: {type(e).__name__}: {e}")
+
+
 def log_subcall_timing(
     subcall: str,
     model: str,

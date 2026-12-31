@@ -94,6 +94,11 @@ class Config:
     # 实现多账号加权轮询、429 冷却、欠费禁用、失败切换、主池挂掉自动降级备池；
     # 未配置时走原有单账号 Provider 路径（完全向后兼容）。
     ai_account_pool: Optional[Dict[str, Any]] = None
+    # 子调用账号池配置（可选）。配置了 ai.secondary_account_pool.primary/fallback 时，
+    # 子调用（关键词提取/文档过滤/安全判定/近期历史关联）使用独立的账号池，
+    # 实现与主回答解耦的健康度追踪、失败切换、自动降级；
+    # 未配置时子调用从主账号池选择账号（向后兼容）。
+    ai_secondary_account_pool: Optional[Dict[str, Any]] = None
 
     # 飞书文档配置
     feishu_docs_enabled: bool = False
@@ -350,6 +355,15 @@ class Config:
                 elif _pool is not None:
                     import warnings
                     warnings.warn("ai.account_pool 不是字典，已忽略")
+
+            # 子调用账号池配置（原样保留由 PooledProvider 解析；字段留空时继承 ai.secondary）
+            if "secondary_account_pool" in data["ai"]:
+                _sub_pool = data["ai"].get("secondary_account_pool")
+                if isinstance(_sub_pool, dict):
+                    config.ai_secondary_account_pool = _sub_pool
+                elif _sub_pool is not None:
+                    import warnings
+                    warnings.warn("ai.secondary_account_pool 不是字典，已忽略")
 
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
             _tr = data["ai"].get("timeout_retries", config.ai_timeout_retries)
