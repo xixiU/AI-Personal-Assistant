@@ -1000,6 +1000,7 @@ class AIProvider(ABC):
 
     _chat_history = None  # 对话历史管理器（类级共享）
     _recent_history_relevance = None  # 近期历史关联器（类级共享）
+    _historical_qa_retriever = None  # 历史相似问答检索器（类级共享）
 
     def __init__(self):
         """初始化 Provider，设置 doc_manager 为 None（由外部注入）"""
@@ -1014,6 +1015,11 @@ class AIProvider(ABC):
     def set_recent_history_relevance(cls, recent_history_relevance):
         """设置近期历史关联器（所有 Provider 共享）"""
         cls._recent_history_relevance = recent_history_relevance
+
+    @classmethod
+    def set_historical_qa_retriever(cls, historical_qa_retriever):
+        """设置历史相似问答检索器（所有 Provider 共享）"""
+        cls._historical_qa_retriever = historical_qa_retriever
 
     def send_message(self, messages: List[Message], session_id: Optional[str] = None) -> str:
         """
@@ -1187,6 +1193,32 @@ class AIProvider(ABC):
             logger.warning(f"近期历史关联查询异常（fail-open）: {e}", exc_info=True)
         return relevant_turns, relevant_history_label
 
+    def _retrieve_historical_qa(self, last_user_text: str) -> str:
+        """
+        前置并行任务之一：历史相似问答检索（向量检索 + 格式化为 few-shot）。
+
+        检索历史中与当前问题语义相似的问答对，格式化为 few-shot 示例文本。
+        本方法在独立线程池中执行，任何异常都按"无检索结果"处理（fail-open）。
+
+        Args:
+            last_user_text: 用户当前问题
+
+        Returns:
+            格式化后的 few-shot 文本；无结果时返回空字符串
+        """
+        if not self._historical_qa_retriever or not last_user_text:
+            return ""
+        try:
+            similar_qa_list = self._historical_qa_retriever.retrieve_similar_qa(
+                query=last_user_text,
+                # 使用检索器初始化时的默认 top_k 和 threshold
+            )
+            if similar_qa_list:
+                return self._historical_qa_retriever.format_as_few_shot(similar_qa_list)
+        except Exception as e:
+            logger.error(f"历史相似问答检索失败: {e}", exc_info=True)
+        return ""
+
     @abstractmethod
     def _send_with_context(
         self,
@@ -1276,6 +1308,10 @@ class AIProvider(ABC):
         doc_future: Optional["Future[Tuple[str, List[Dict[str, Any]]]]"] = (
             submit_precall(self._get_doc_context, messages) if uses_template else None
         )
+        qa_future: Optional["Future[str]"] = None
+        # 历史相似问答检索：有检索器且有问题文本时生效
+        if self._historical_qa_retriever and last_user_text:
+            qa_future = submit_precall(self._retrieve_historical_qa, last_user_text)
 
         # 汇合 1：安全判定（异常 fail-open，与原串行实现一致）
         try:
@@ -1285,8 +1321,8 @@ class AIProvider(ABC):
             guard_hit = None
 
         if guard_hit is not None:
-            # 丢弃另外两路：未开始的取消，已在跑的不等待、结果（含异常）一律不读
-            for pending in (history_future, doc_future):
+            # 丢弃另外三路：未开始的取消，已在跑的不等待、结果（含异常）一律不读
+            for pending in (history_future, doc_future, qa_future):
                 if pending is not None:
                     pending.cancel()
             from ai_assistant.utils.prompt_guard import REFUSAL_MESSAGE
@@ -1333,6 +1369,15 @@ class AIProvider(ABC):
             else:
                 doc_context = doc_result or ""
 
+        # 汇合 4：历史相似问答检索（任何异常按"无检索结果"处理）
+        historical_qa_prompt = ""
+        if qa_future is not None:
+            try:
+                historical_qa_prompt = qa_future.result()
+            except Exception as e:
+                logger.warning(f"历史相似问答检索异常（fail-open）: {e}", exc_info=True)
+                historical_qa_prompt = ""
+
         # 注入相关历史：作为独立的 user/assistant 轮次插在最后一条 user 消息之前。
         # 不拼进当前消息文本：模式判定（/运维、斜杠指令等）看的是当前消息开头。
         # 不用 system 角色：Anthropic Messages API 不接受 messages 里的 system。
@@ -1342,10 +1387,17 @@ class AIProvider(ABC):
             if not injected:
                 relevant_history_label = ""  # 没注入成功就不标注，避免误导用户
 
-        if uses_template:
-            result = self._send_with_context(messages, doc_context, session_id)
-        else:
-            result = self.send_message(messages, session_id=session_id)
+        # 设置历史相似问答 few-shot 到 ContextVar，供 Provider 子类读取注入 system prompt
+        from ai_assistant.core.historical_qa_retriever import set_historical_qa_prompt, reset_historical_qa_prompt
+        qa_token = set_historical_qa_prompt(historical_qa_prompt)
+        try:
+            if uses_template:
+                result = self._send_with_context(messages, doc_context, session_id)
+            else:
+                result = self.send_message(messages, session_id=session_id)
+        finally:
+            # 重置 ContextVar，防止线程复用时串到下一个请求
+            reset_historical_qa_prompt(qa_token)
         # 耗时口径：从前置三路并行开始到主回答结束（原口径是文档检索 + 主回答）
         duration = time.time() - start
 
@@ -1537,6 +1589,18 @@ class AIProvider(ABC):
                         user_name=user_name,
                         message_id=message_id,
                     )
+
+                    # 异步将问答对写入向量库（后台线程执行，不阻塞回复）
+                    if self._historical_qa_retriever and record_id and query and reply:
+                        self._historical_qa_retriever.index_qa_async(
+                            record_id=record_id,
+                            query=query,
+                            answer=reply,
+                            timestamp=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            user_id=user_id,
+                            source=source,
+                            session_id=session_id,
+                        )
             except Exception as e:
                 logger.warning(f"保存对话历史失败: {e}")
 

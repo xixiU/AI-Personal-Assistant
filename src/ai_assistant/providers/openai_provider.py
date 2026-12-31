@@ -464,6 +464,12 @@ class OpenAIProvider(AIProvider):
                 "📎 参考文档：\n"
                 "- [文档标题](原文链接)"
             )
+        # 注入历史相似问答（从 ContextVar 读取，由 AIProvider.call() 设置）
+        from ai_assistant.core.historical_qa_retriever import get_historical_qa_prompt
+        historical_qa_prompt = get_historical_qa_prompt()
+        if historical_qa_prompt:
+            system_content += f"\n\n{historical_qa_prompt}"
+
         api_messages: List[Dict[str, Any]] = [{"role": "system", "content": system_content}]
 
         for msg in messages:

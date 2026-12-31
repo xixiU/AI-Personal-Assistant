@@ -73,6 +73,9 @@ class Config:
     ai_primary_base_url: str = "http://localhost:8000"
     ai_primary_api_key: str = ""
     ai_primary_model: str = "gpt-4-vision-preview"
+    # 配置文件里是否显式写了 ai.primary（用于账号池条目缺省时决定是否继承，避免把
+    # dataclass 默认值 openai/localhost/gpt-4-vision-preview 误当作现场配置）
+    ai_primary_configured: bool = False
     # 与 config.example.yaml / README 保持一致；现场 config.yaml 未写 ai.timeout 时以此为实际生效值
     ai_timeout: int = 90
     # 主回答 APITimeoutError 时主模型的重试次数；重试仍超时才回退二级模型。
@@ -87,6 +90,10 @@ class Config:
     # 子调用（关键词提取/文档过滤/质量评估/安全判定等）单次超时（秒）。
     # config.yaml 被 gitignore，现场旧配置不配此键时也必须靠这个默认值生效。
     ai_secondary_subcall_timeout: int = 20
+    # 账号池配置（可选）。配置了 ai.account_pool.primary/fallback 时启用 PooledProvider，
+    # 实现多账号加权轮询、429 冷却、欠费禁用、失败切换、主池挂掉自动降级备池；
+    # 未配置时走原有单账号 Provider 路径（完全向后兼容）。
+    ai_account_pool: Optional[Dict[str, Any]] = None
 
     # 飞书文档配置
     feishu_docs_enabled: bool = False
@@ -96,6 +103,14 @@ class Config:
     feishu_docs_cache_ttl: int = 86400  # 缓存有效期（秒），默认1天
     # 关键词提取结果短时缓存（秒），<=0 关闭；现场旧配置不配此键时靠默认值生效
     feishu_docs_keyword_cache_ttl: int = 1800
+    # AI文档标题过滤结果缓存（秒），<=0 关闭；默认与关键词缓存同TTL
+    feishu_docs_doc_filter_cache_ttl: int = 1800
+    # AI文档标题过滤结果缓存最大条目数（超出按LRU淘汰）
+    feishu_docs_doc_filter_cache_max_entries: int = 512
+    # 本地关键词直查与索引检索/AI标题过滤并行执行开关
+    feishu_docs_parallel_search: bool = True
+    # 文档检索并行任务线程池大小（<=0 或非法时回落默认值 8）
+    feishu_docs_search_parallel_max_workers: int = 8
     feishu_docs_sources: List[str] = None  # 知识库/云空间 token 列表
 
     # 统一告警通道（文档同步失败、提示词攻击拦截等都走这里）
@@ -121,6 +136,8 @@ class Config:
     system_disable_proxy: bool = True  # 禁用系统代理（避免代理干扰内网访问）
     system_event_queue_size: int = 100  # 事件队列最大长度
     system_max_concurrent_workers: int = 5  # 最大并发处理数
+    system_prep_max_workers: int = 16  # 主流程前置并行任务池大小（<=0 或非法时回落默认值）
+    system_prep_parallel: bool = True  # 主流程前置任务（历史重建/用户信息/进度卡片）并行开关
     # 自有前端 Web（首页 / Web 聊天 / Web 反馈接口）开关。
     # 默认关闭：当前前端无鉴权，任何人都能访问，公网/共享环境下有风险。
     # 关闭时仍保留飞书 webhook（/webhook/feishu、/webhook/feishu/card）与 /health。
@@ -176,6 +193,9 @@ class Config:
 
     # 近期历史关联配置（从 context 段读取）
     context_recent_history: Optional[Dict[str, Any]] = None  # 近期历史关联配置（enabled, time_window_minutes, max_candidates, max_inject_chars 等）
+
+    # 历史相似问答检索配置（从 context 段读取）
+    context_historical_qa: Optional[Dict[str, Any]] = None  # 历史相似问答检索配置（enabled, top_k, similarity_threshold, persist_dir 等）
 
     def __post_init__(self):
         """初始化后处理"""
@@ -277,6 +297,9 @@ class Config:
             # 解析近期历史关联配置
             if "recent_history" in data["context"]:
                 config.context_recent_history = data["context"]["recent_history"]
+            # 解析历史相似问答检索配置
+            if "historical_qa" in data["context"]:
+                config.context_historical_qa = data["context"]["historical_qa"]
 
         # 解析日志文件附件配置
         if "log_files" in data:
@@ -294,6 +317,7 @@ class Config:
         if "ai" in data:
             if "primary" in data["ai"]:
                 primary = data["ai"]["primary"]
+                config.ai_primary_configured = True
                 config.ai_primary_provider = _strip_config_str(
                     primary.get("provider", config.ai_primary_provider))
                 config.ai_primary_base_url = _strip_config_str(
@@ -318,6 +342,15 @@ class Config:
                     secondary.get("subcall_timeout") or config.ai_secondary_subcall_timeout
                 )
 
+            # 账号池配置（原样保留由 PooledProvider 解析，字段留空时继承 ai.primary）
+            if "account_pool" in data["ai"]:
+                _pool = data["ai"].get("account_pool")
+                if isinstance(_pool, dict):
+                    config.ai_account_pool = _pool
+                elif _pool is not None:
+                    import warnings
+                    warnings.warn("ai.account_pool 不是字典，已忽略")
+
             config.ai_timeout = data["ai"].get("timeout", config.ai_timeout)
             _tr = data["ai"].get("timeout_retries", config.ai_timeout_retries)
             try:
@@ -335,6 +368,18 @@ class Config:
             config.feishu_docs_cache_ttl = docs.get("cache_ttl", config.feishu_docs_cache_ttl)
             config.feishu_docs_keyword_cache_ttl = docs.get(
                 "keyword_cache_ttl", config.feishu_docs_keyword_cache_ttl
+            )
+            config.feishu_docs_doc_filter_cache_ttl = docs.get(
+                "doc_filter_cache_ttl", config.feishu_docs_doc_filter_cache_ttl
+            )
+            config.feishu_docs_doc_filter_cache_max_entries = docs.get(
+                "doc_filter_cache_max_entries", config.feishu_docs_doc_filter_cache_max_entries
+            )
+            config.feishu_docs_parallel_search = docs.get(
+                "parallel_search", config.feishu_docs_parallel_search
+            )
+            config.feishu_docs_search_parallel_max_workers = docs.get(
+                "search_parallel_max_workers", config.feishu_docs_search_parallel_max_workers
             )
             config.feishu_docs_sources = docs.get("sources", config.feishu_docs_sources)
             # 向后兼容：旧配置把 alert_webhook 放在 feishu_docs 下，先读到统一字段
@@ -371,6 +416,8 @@ class Config:
             config.system_disable_proxy = data["system"].get("disable_proxy", config.system_disable_proxy)
             config.system_event_queue_size = data["system"].get("event_queue_size", config.system_event_queue_size)
             config.system_max_concurrent_workers = data["system"].get("max_concurrent_workers", config.system_max_concurrent_workers)
+            config.system_prep_max_workers = data["system"].get("prep_max_workers", config.system_prep_max_workers)
+            config.system_prep_parallel = data["system"].get("prep_parallel", config.system_prep_parallel)
             config.system_web_frontend_enabled = data["system"].get("web_frontend_enabled", config.system_web_frontend_enabled)
 
         # 解析向量数据库配置

@@ -91,6 +91,16 @@ class AIAssistant:
         # 注册退出清理函数
         atexit.register(self._cleanup_on_exit)
 
+        # 配置并行任务池大小（必须在任何 submit 之前；池创建后修改不生效）
+        from ai_assistant.core.parallel_executor import (
+            configure_prep_executor,
+            configure_search_executor,
+        )
+        configure_prep_executor(getattr(self.config, 'system_prep_max_workers', None))
+        configure_search_executor(
+            getattr(self.config, 'feishu_docs_search_parallel_max_workers', None)
+        )
+
         # 初始化各个模块
         self.context_manager = ContextManager(
             max_messages=self.config.context_max_messages,
@@ -159,26 +169,34 @@ class AIAssistant:
                 f"请检查 config.yaml 的 ai.primary.model 是否漏配或被注释"
             )
 
-        if provider_type == "anthropic":
-            from ai_assistant.providers.anthropic_provider import AnthropicProvider
-            self.ai_provider = AnthropicProvider(
-                api_key=self.config.ai_primary_api_key,
-                model=self.config.ai_primary_model,
-                base_url=self.config.ai_primary_base_url if self.config.ai_primary_base_url else None,
-                timeout=self.config.ai_timeout,
-                feedback_manager=self.feedback_manager,
-                secondary_config=secondary_config,
-                timeout_retries=getattr(self.config, "ai_timeout_retries", 2),
-            )
-        else:
-            from ai_assistant.providers.openai_provider import OpenAIProvider
-            self.ai_provider = OpenAIProvider(
-                base_url=self.config.ai_primary_base_url,
-                api_key=self.config.ai_primary_api_key,
-                model=self.config.ai_primary_model,
-                timeout=self.config.ai_timeout,
-                secondary_config=secondary_config,
-            )
+        # 账号池模式：配置了 ai.account_pool（primary/fallback）或环境变量
+        # AI_ACCOUNT_POOL_JSON 时，用 PooledProvider 包装多个账号 Provider。
+        # 未配置时走原有单账号 Provider，完全向后兼容。
+        self.ai_provider = None
+        if self._account_pool_raw_config() is not None:
+            self.ai_provider = self._maybe_wrap_account_pool(secondary_config=secondary_config)
+
+        if self.ai_provider is None:
+            if provider_type == "anthropic":
+                from ai_assistant.providers.anthropic_provider import AnthropicProvider
+                self.ai_provider = AnthropicProvider(
+                    api_key=self.config.ai_primary_api_key,
+                    model=self.config.ai_primary_model,
+                    base_url=self.config.ai_primary_base_url if self.config.ai_primary_base_url else None,
+                    timeout=self.config.ai_timeout,
+                    feedback_manager=self.feedback_manager,
+                    secondary_config=secondary_config,
+                    timeout_retries=getattr(self.config, "ai_timeout_retries", 2),
+                )
+            else:
+                from ai_assistant.providers.openai_provider import OpenAIProvider
+                self.ai_provider = OpenAIProvider(
+                    base_url=self.config.ai_primary_base_url,
+                    api_key=self.config.ai_primary_api_key,
+                    model=self.config.ai_primary_model,
+                    timeout=self.config.ai_timeout,
+                    secondary_config=secondary_config,
+                )
 
         # 初始化代码排查工具（如果启用）
         if getattr(self.config, 'troubleshoot_enabled', False):
@@ -252,6 +270,9 @@ class AIAssistant:
                 doc_base_url=getattr(self.config, 'feishu_docs_doc_base_url', ''),
                 alert_webhook=getattr(self.config, 'alert_webhook', None),
                 keyword_cache_ttl=getattr(self.config, 'feishu_docs_keyword_cache_ttl', 1800),
+                doc_filter_cache_ttl=getattr(self.config, 'feishu_docs_doc_filter_cache_ttl', 1800),
+                doc_filter_cache_max_entries=getattr(self.config, 'feishu_docs_doc_filter_cache_max_entries', 512),
+                parallel_search=getattr(self.config, 'feishu_docs_parallel_search', True),
             )
             # 回填 doc_manager 到 Provider
             self.ai_provider.doc_manager = doc_manager
@@ -333,6 +354,30 @@ class AIAssistant:
             )
             AIProvider.set_recent_history_relevance(recent_history_relevance)
             logger.info("近期历史关联器已注入到 AIProvider")
+
+            # 初始化并注入历史相似问答检索器
+            from ai_assistant.core.historical_qa_retriever import HistoricalQARetriever
+
+            historical_qa_config = getattr(self.config, 'context_historical_qa', None) or {}
+            if historical_qa_config.get('enabled', True):
+                # 复用文档管理器的 embedding 函数（如果已初始化），避免重复加载模型
+                embedding_fn = None
+                if self.doc_manager and hasattr(self.doc_manager, '_search_engine'):
+                    embedding_fn = self.doc_manager._search_engine._embedding_fn
+
+                historical_qa_retriever = HistoricalQARetriever(
+                    persist_dir=historical_qa_config.get('persist_dir', './data/qa_vector_db'),
+                    collection_name=historical_qa_config.get('collection_name', 'chat_history_qa'),
+                    use_gpu=getattr(self.config, 'vector_db_use_gpu', False),
+                    gpu_id=getattr(self.config, 'vector_db_gpu_id', 0),
+                    batch_size=getattr(self.config, 'vector_db_batch_size', 32),
+                    top_k=historical_qa_config.get('top_k', 3),
+                    similarity_threshold=historical_qa_config.get('similarity_threshold', 0.7),
+                    max_answer_chars=historical_qa_config.get('max_answer_chars', 500),
+                    embedding_fn=embedding_fn,
+                )
+                AIProvider.set_historical_qa_retriever(historical_qa_retriever)
+                logger.info("历史相似问答检索器已注入到 AIProvider")
         else:
             self.chat_history = None
 
@@ -888,14 +933,64 @@ class AIAssistant:
             #     引用链的完整问答，作为唯一真相源。不依赖内存窗口（内存有 max_messages=10
             #     截断 + 会话过期 + 重启易失三大限制，无法保证"完整历史"）。
             #   - 无引用 → 全新对话：内存该 key 必为空，context_messages 只含当前这条，零历史。
+            #
+            # 前置准备并行化：引用链历史重建（DB 查询）、用户信息获取（飞书通讯录 API）、
+            # 进度卡片发送（飞书 API）彼此无数据依赖，提交到独立的 prep 池并行执行，
+            # 总耗时取最慢一路而不是三者相加。池大小由 system.prep_max_workers 配置。
+            # prep 池禁止复用 event-worker/precall 池（会互相等待导致线程饥饿，见 parallel_executor）。
+            from ai_assistant.core.parallel_executor import submit_prep_task
+            prep_enabled = getattr(getattr(self, 'config', None), 'system_prep_parallel', True)
+
+            history_future = None
             if root_id and self.chat_history:
-                context_messages = self._rebuild_context_from_chain(
-                    context_key,
-                    user_message,
-                    # 编辑重答时排除被编辑消息自己的旧轮次，避免新旧两版同时进上下文
-                    exclude_message_id=message_id if parsed.get("is_updated") else "",
+                if prep_enabled:
+                    history_future = submit_prep_task(
+                        self._rebuild_context_from_chain,
+                        context_key,
+                        user_message,
+                        # 编辑重答时排除被编辑消息自己的旧轮次，避免新旧两版同时进上下文
+                        exclude_message_id=message_id if parsed.get("is_updated") else "",
+                    )
+                else:
+                    context_messages = self._rebuild_context_from_chain(
+                        context_key,
+                        user_message,
+                        exclude_message_id=message_id if parsed.get("is_updated") else "",
+                    )
+
+            # 获取用户信息（飞书通讯录 API，失败不阻断流程）——与历史重建并行
+            feishu_user_id = parsed.get("sender_id", "")
+            feishu_user_name = ""
+            user_name_future = None
+            if feishu_user_id:
+                get_user_name = getattr(adapter, 'get_user_name', None)
+                if prep_enabled and callable(get_user_name):
+                    user_name_future = submit_prep_task(get_user_name, feishu_user_id)
+                elif callable(get_user_name):
+                    try:
+                        feishu_user_name = get_user_name(feishu_user_id)
+                        if feishu_user_name:
+                            logger.info(f"获取用户信息: user_id={feishu_user_id[:8]}..., name={feishu_user_name}")
+                    except Exception as e:
+                        logger.warning(f"获取用户信息失败（不影响回复）: {e}")
+
+            # 进度卡片：先回复一张“处理中”卡片（失败为 None，回退原流程），
+            # 工具循环中按阶段 PATCH 更新，最终回复也 PATCH 到这张卡片上。
+            # 回调经 contextvar 传入：call 与工具循环在本线程同步执行，可读到；
+            # 必须在 finally 里 reset，防止线程池复用线程时串到下一个请求。
+            from ai_assistant.core.progress_context import set_progress_callback, reset_progress_callback
+            progress_card_future = None
+            if prep_enabled:
+                progress_card_future = submit_prep_task(
+                    self._send_feishu_progress_card, adapter, message_id
                 )
             else:
+                progress_message_id = self._send_feishu_progress_card(adapter, message_id)
+
+            # 汇合历史重建结果（异常保持与串行实现一致：向上抛出由外层兜底）
+            if history_future is not None:
+                context_messages = history_future.result()
+            elif not (root_id and self.chat_history):
                 context_messages = self.context_manager.get_context(context_key)
             logger.info(f"Sending {len(context_messages)} messages to AI (context_key={context_key})")
 
@@ -919,40 +1014,56 @@ class AIAssistant:
                 "chat_type": parsed.get("chat_type", "p2p"),
             }
 
-            # 获取用户信息（飞书通讯录 API，失败不阻断流程）
-            feishu_user_id = parsed.get("sender_id", "")
-            feishu_user_name = ""
-            if feishu_user_id:
+            # 汇合用户信息（与历史重建并行）
+            if user_name_future is not None:
                 try:
-                    feishu_user_name = adapter.get_user_name(feishu_user_id)
+                    feishu_user_name = user_name_future.result()
                     if feishu_user_name:
                         logger.info(f"获取用户信息: user_id={feishu_user_id[:8]}..., name={feishu_user_name}")
                 except Exception as e:
                     logger.warning(f"获取用户信息失败（不影响回复）: {e}")
 
-            # 飞书用户自动注册（首次使用时自动创建账号）
+            # 飞书用户自动注册（首次使用时自动创建账号）——不阻塞主流程：
+            # 依赖获取到的用户昵称，提交到 prep 池与进度卡片/AI 调用并行，调用前再汇合
+            register_future = None
             if feishu_user_id and hasattr(self, 'user_manager'):
-                try:
-                    self._auto_register_feishu_user(
+                if prep_enabled:
+                    register_future = submit_prep_task(
+                        self._auto_register_feishu_user,
                         feishu_user_id,
                         feishu_user_name,
-                        adapter
+                        adapter,
                     )
-                except Exception as e:
-                    # 自动注册失败不影响正常问答流程（降级处理）
-                    logger.error(f"飞书用户自动注册失败（不影响回复）: {e}", exc_info=True)
+                else:
+                    try:
+                        self._auto_register_feishu_user(
+                            feishu_user_id,
+                            feishu_user_name,
+                            adapter
+                        )
+                    except Exception as e:
+                        # 自动注册失败不影响正常问答流程（降级处理）
+                        logger.error(f"飞书用户自动注册失败（不影响回复）: {e}", exc_info=True)
 
-            # 进度卡片：先回复一张“处理中”卡片（失败为 None，回退原流程），
-            # 工具循环中按阶段 PATCH 更新，最终回复也 PATCH 到这张卡片上。
-            # 回调经 contextvar 传入：call 与工具循环在本线程同步执行，可读到；
-            # 必须在 finally 里 reset，防止线程池复用线程时串到下一个请求。
-            from ai_assistant.core.progress_context import set_progress_callback, reset_progress_callback
-            progress_message_id = self._send_feishu_progress_card(adapter, message_id)
+            # 汇合进度卡片 message_id（与历史重建/用户信息/自动注册并行）
+            if progress_card_future is not None:
+                try:
+                    progress_message_id = progress_card_future.result()
+                except Exception as e:
+                    logger.warning(f"发送进度卡片并行任务失败（回退为直接回复）: {e}")
+                    progress_message_id = None
             progress_token = None
             if progress_message_id:
                 progress_token = set_progress_callback(
                     self._make_feishu_progress_callback(adapter, progress_message_id)
                 )
+
+            # 汇合用户自动注册（任何异常均不影响主流程，与串行实现一致）
+            if register_future is not None:
+                try:
+                    register_future.result()
+                except Exception as e:
+                    logger.error(f"飞书用户自动注册失败（不影响回复）: {e}", exc_info=True)
 
             # 调用 AI 生成回复
             ai_start = time_mod.time()
@@ -2383,6 +2494,59 @@ class AIAssistant:
             self._patch_feishu_progress(adapter, progress_message_id, text)
 
         return _callback
+
+    def _account_pool_raw_config(self):
+        """读取账号池原始配置（config.yaml 的 ai.account_pool 或环境变量）；未配置返回 None"""
+        from ai_assistant.core.account_pool import load_account_pool_config
+        return load_account_pool_config(getattr(self.config, "ai_account_pool", None))
+
+    def _maybe_wrap_account_pool(self, secondary_config: dict):
+        """
+        若配置了 ai.account_pool（或环境变量 AI_ACCOUNT_POOL_JSON），构造 PooledProvider
+        （多账号健康追踪 + 加权选择 + 失败切换 + 自动降级）。
+
+        - 账号条目留空 provider/model/base_url 时继承 ai.primary（仅当 primary 显式配置）；
+        - 账号池配置非法（无有效账号等）：打 ERROR 并返回 None，由调用方回退到单账号
+          Provider，避免配置错误导致启动失败。
+        """
+        raw = self._account_pool_raw_config()
+        if raw is None:
+            return None
+
+        defaults = {}
+        if getattr(self.config, "ai_primary_configured", False):
+            defaults = {
+                "provider": self.config.ai_primary_provider,
+                "model": self.config.ai_primary_model,
+                "base_url": self.config.ai_primary_base_url or "",
+            }
+
+        try:
+            from ai_assistant.core.pooled_provider import (
+                PooledProvider,
+                make_webhook_alert,
+            )
+
+            alert_webhook = getattr(self.config, "alert_webhook", None)
+            wrapped = PooledProvider.from_config(
+                raw=raw,
+                defaults=defaults,
+                secondary_config=secondary_config,
+                timeout=self.config.ai_timeout,
+                timeout_retries=getattr(self.config, "ai_timeout_retries", 2),
+                feedback_manager=self.feedback_manager,
+                on_alert=make_webhook_alert(alert_webhook),
+            )
+            stats = wrapped.account_pool_stats()
+            logger.info(
+                f"AI 账号池已启用: primary={stats['primary_total']}, "
+                f"fallback={stats['fallback_total']}, "
+                f"accounts={[a['name'] for a in stats['accounts']]}"
+            )
+            return wrapped
+        except Exception as e:
+            logger.error(f"账号池初始化失败，回退到单账号 Provider: {type(e).__name__}: {e}")
+            return None
 
     def _load_config(self, config_path: str) -> Config:
         """加载配置文件"""

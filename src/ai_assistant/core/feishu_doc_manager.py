@@ -19,6 +19,7 @@ from loguru import logger
 from ai_assistant.core.simple_mcp_client import SimpleMCPClient
 from ai_assistant.core.hybrid_search import HybridSearchEngine
 from ai_assistant.core.ai_provider import KeywordExtractionResult
+from ai_assistant.core.parallel_executor import submit_search_task
 from ai_assistant.utils.log_summary import summarize_text
 from ai_assistant.utils.local_doc_grep import (
     DOC_EXTENSIONS,
@@ -104,6 +105,99 @@ class KeywordResultCache:
             self._data.clear()
 
 
+class DocFilterCache:
+    """
+    AI文档标题过滤结果的线程安全 TTL 缓存（超上限按 LRU 淘汰）。
+
+    用于 _filter_docs_by_ai 子调用：相同query + 相同候选文档集合时，
+    直接返回缓存的过滤结果，省掉一次 LLM 调用（1-3秒）。
+
+    key 为 sha1(query + 候选文档标题列表)，value 为过滤后的文档索引列表。
+    """
+
+    def __init__(self, ttl_seconds: float, max_entries: int = 512) -> None:
+        """
+        Args:
+            ttl_seconds: 缓存有效期（秒），<=0 关闭缓存
+            max_entries: 最大缓存条目数，超出按 LRU 淘汰
+        """
+        self.ttl_seconds: float = ttl_seconds
+        self.max_entries: int = max(1, max_entries)
+        self._data: "OrderedDict[str, Tuple[float, List[int]]]" = OrderedDict()
+        self._lock = threading.Lock()
+
+    @property
+    def enabled(self) -> bool:
+        """TTL <= 0 时关闭缓存"""
+        return self.ttl_seconds > 0
+
+    @staticmethod
+    def make_key(query_text: str, doc_titles: List[str]) -> str:
+        """
+        生成缓存key：query + 候选文档标题列表的sha1
+
+        Args:
+            query_text: 用户查询
+            doc_titles: 候选文档标题列表（保持顺序）
+
+        Returns:
+            缓存key；空query或空文档列表时返回空串（不缓存）
+        """
+        normalized_query = " ".join((query_text or "").split())
+        if not normalized_query or not doc_titles:
+            return ""
+
+        # 拼接query + 文档标题列表，用换行符分隔
+        combined = normalized_query + "\n" + "\n".join(doc_titles)
+        return hashlib.sha1(combined.encode("utf-8")).hexdigest()
+
+    def get(self, key: str) -> Optional[List[int]]:
+        """
+        获取缓存的过滤结果
+
+        Args:
+            key: 缓存key
+
+        Returns:
+            命中且未过期返回文档索引列表副本，否则返回 None
+        """
+        if not self.enabled or not key:
+            return None
+        now = time.monotonic()
+        with self._lock:
+            item = self._data.get(key)
+            if item is None:
+                return None
+            expires_at, indices = item
+            if expires_at <= now:
+                del self._data[key]
+                return None
+            self._data.move_to_end(key)
+            return list(indices)  # 返回副本
+
+    def put(self, key: str, indices: List[int]) -> None:
+        """
+        写入缓存
+
+        Args:
+            key: 缓存key
+            indices: 过滤后的文档索引列表
+        """
+        if not self.enabled or not key:
+            return
+        expires_at = time.monotonic() + self.ttl_seconds
+        with self._lock:
+            self._data[key] = (expires_at, list(indices))  # 存副本
+            self._data.move_to_end(key)
+            while len(self._data) > self.max_entries:
+                self._data.popitem(last=False)
+
+    def clear(self) -> None:
+        """清空缓存（更换 AI provider 时调用）"""
+        with self._lock:
+            self._data.clear()
+
+
 class FeishuDocManager:
     """飞书文档管理器，支持本地缓存和递归目录遍历"""
 
@@ -125,6 +219,9 @@ class FeishuDocManager:
         doc_base_url: str = "",
         alert_webhook: Optional[str] = None,
         keyword_cache_ttl: float = DEFAULT_KEYWORD_CACHE_TTL,
+        doc_filter_cache_ttl: float = DEFAULT_KEYWORD_CACHE_TTL,
+        doc_filter_cache_max_entries: int = 512,
+        parallel_search: bool = True,
     ):
         """
         Args:
@@ -141,6 +238,9 @@ class FeishuDocManager:
             doc_base_url: 飞书文档域名（如 https://xxx.feishu.cn），用于生成文档链接
             alert_webhook: 飞书告警 Webhook URL（可选）
             keyword_cache_ttl: 关键词提取结果缓存有效期（秒），<=0 关闭，默认 1800
+            doc_filter_cache_ttl: AI文档标题过滤结果缓存有效期（秒），<=0 关闭，默认 1800
+            doc_filter_cache_max_entries: 文档过滤结果缓存最大条目数（超出按LRU淘汰），默认 512
+            parallel_search: 是否并行执行本地 grep 与索引检索 / AI 标题过滤，默认 True
         """
         self.mcp_client = SimpleMCPClient(mcp_url)
         self.cache_dir = Path(cache_dir)
@@ -160,6 +260,13 @@ class FeishuDocManager:
         self._stop_event = threading.Event()
         self._ai_provider = None  # AI provider 用于标题过滤，在初始化后设置
         self._keyword_cache = KeywordResultCache(ttl_seconds=self._resolve_ttl(keyword_cache_ttl))
+        # 文档标题过滤结果缓存
+        self._doc_filter_cache = DocFilterCache(
+            ttl_seconds=self._resolve_ttl(doc_filter_cache_ttl),
+            max_entries=doc_filter_cache_max_entries
+        )
+        # 本地 grep 与索引检索并行执行开关（关闭后走原有串行顺序，便于对比排查）
+        self._parallel_search = bool(parallel_search)
 
         # 混合检索引擎（支持 GPU 加速）
         vector_db_dir = str(Path(cache_dir) / "_vector_db")
@@ -289,6 +396,22 @@ class FeishuDocManager:
                 logger.warning(f"忽略无效的 source 配置: {s}")
         return normalized
 
+    def _resolve_grep_future(self, grep_future, keywords: List[str]) -> List[Dict[str, Any]]:
+        """
+        取回并行提交的本地 grep 结果；grep_future 为 None（未启用并行）时同步执行。
+
+        异常按 fail-open 处理返回空列表：本地直查失败不应中断文档检索主链路
+        （原串行实现里 grep_local_docs 内部已吞掉单文件错误，这里兜住的是
+        线程池提交/取结果的异常）。
+        """
+        if grep_future is None:
+            return grep_local_docs(self._grep_docs_config, keywords)
+        try:
+            return grep_future.result()
+        except Exception as e:
+            logger.warning(f"本地文档关键词直查并行任务失败（降级为空）: {e}")
+            return []
+
     def get_documents_by_query(self, query_text: str) -> Tuple[str, List[Dict[str, Any]]]:
         """
         根据查询文本获取相关文档内容
@@ -340,33 +463,49 @@ class FeishuDocManager:
 
         # 本地关键词直查：不依赖索引；排在向量结果前面，不经 AI 标题过滤
         # （内容命中的文件名常和提问看不出关联，标题过滤会把它们删掉）
-        grep_docs = grep_local_docs(self._grep_docs_config, keywords)
+        # 与「确保索引 → 混合检索 → AI 标题过滤」无数据依赖，并行执行：
+        # grep 是文件级扫描（最坏有全局时间预算），索引链涉及 CPU 向量化 + 一次 LLM
+        # 标题过滤（1-3s），串行时两者耗时相加，并行后总耗时取两者较大值。
+        grep_future = None
+        if self.sources and self._grep_docs_config and self._parallel_search:
+            grep_future = submit_search_task(grep_local_docs, self._grep_docs_config, keywords)
 
         if not self.sources:
             # 只配了直查目录：没有 sources 时后台同步不跑，也不在前台建索引
-            results = grep_docs
+            results = grep_local_docs(self._grep_docs_config, keywords)
         else:
             # 确保文档已加载并建立索引
             self._ensure_indexed()
 
             # 检查索引是否就绪（可能正在后台重建）；直查有结果就先返回直查结果
-            if not self._indexed and grep_docs:
-                logger.warning("文档索引正在后台重建中，本次只返回本地关键词直查结果")
-                candidates = []
-            elif not self._indexed:
-                logger.warning(f"文档索引正在后台重建中，暂时无法检索，请稍后再试")
-                from ai_assistant.core.ai_provider import DocIndexingInProgressError
-                raise DocIndexingInProgressError("文档索引正在更新中，请稍后再试")
+            if not self._indexed:
+                # 需要先拿到 grep 结果才能判断是否可降级，此时才同步等待
+                grep_docs = self._resolve_grep_future(grep_future, keywords)
+                grep_future = None  # 已取回，后续不再重复执行
+                if grep_docs:
+                    logger.warning("文档索引正在后台重建中，本次只返回本地关键词直查结果")
+                    candidates = []
+                else:
+                    logger.warning(f"文档索引正在后台重建中，暂时无法检索，请稍后再试")
+                    from ai_assistant.core.ai_provider import DocIndexingInProgressError
+                    raise DocIndexingInProgressError("文档索引正在更新中，请稍后再试")
             else:
+                grep_docs = None  # 尚未取回，与后续检索/AI 过滤并行
                 # 使用混合检索（返回更多候选）
                 candidates = self._search_engine.search(enhanced_query, top_k=self.MAX_DOCS_IN_PROMPT)
+
+            # 用 AI 过滤标题：判断哪些文档标题与 query 相关
+            # 这一步同样与本地 grep 并行（candidates 为空时不需要过滤）
+            results = self._filter_docs_by_ai(cleaned_query, candidates) if candidates else []
+
+            if grep_docs is None:
+                # 取回并行 grep 结果；原本同步执行该步，与上面的检索/AI 过滤合并为同一段
+                grep_docs = self._resolve_grep_future(grep_future, keywords)
+                grep_future = None
 
             if not candidates and not grep_docs:
                 logger.info(f"检索无结果: {summarize_text(query_text, label='query')}")
                 return "", []
-
-            # 用 AI 过滤标题：判断哪些文档标题与 query 相关
-            results = self._filter_docs_by_ai(cleaned_query, candidates) if candidates else []
 
             if not results and candidates:
                 logger.info(f"AI 过滤后无结果，使用原始检索结果")
@@ -1310,10 +1449,22 @@ class FeishuDocManager:
                 logger.error(f"保存缓存失败: source={source_token}, error={e}")
 
     def _filter_docs_by_ai(self, query: str, docs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """用 AI 过滤文档：判断标题（含父目录）与 query 的相关性"""
+        """用 AI 过滤文档：判断标题（含父目录）与 query 的相关性（支持缓存）"""
         if not self._ai_provider or not docs:
             logger.debug(f"无 AI provider 或无文档，返回前 {self.MAX_DOCS_IN_PROMPT} 篇")
             return docs[:self.MAX_DOCS_IN_PROMPT]
+
+        # 尝试从缓存获取过滤结果
+        doc_titles = [doc.get("path", doc.get("title", "")) for doc in docs]
+        cache_key = DocFilterCache.make_key(query, doc_titles)
+        cached_indices = self._doc_filter_cache.get(cache_key)
+        if cached_indices is not None:
+            filtered = [docs[i] for i in cached_indices]
+            logger.info(
+                f"AI 标题过滤命中缓存（跳过 LLM）: query={summarize_text(query, label='query')}, "
+                f"保留 {len(filtered)} 篇: {[d['title'] for d in filtered]}"
+            )
+            return filtered
 
         try:
             candidates_lines = []
@@ -1335,6 +1486,8 @@ class FeishuDocManager:
             )
 
             if selected_indices:
+                # 缓存有效结果（只缓存解析成功的结果）
+                self._doc_filter_cache.put(cache_key, selected_indices)
                 filtered = [docs[i] for i in selected_indices]
                 logger.info(f"AI 过滤后保留 {len(filtered)} 篇: {[d['title'] for d in filtered]}")
                 return filtered
@@ -1351,6 +1504,7 @@ class FeishuDocManager:
         self._ai_provider = ai_provider
         # 换了 provider（模型可能不同）时旧的提取结果不再可信
         self._keyword_cache.clear()
+        self._doc_filter_cache.clear()
 
     @staticmethod
     def _resolve_ttl(raw: Any) -> float:

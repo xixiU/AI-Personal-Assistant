@@ -75,6 +75,39 @@ ai:
   timeout: 90  # 超时时间（秒），文档获取可能较慢，建议设置较大值
   timeout_retries: 2  # 主回答超时（APITimeoutError）时主模型重试次数，仍失败才回退二级模型；连接错误/5xx 策略不变
 
+  # ===== 账号池配置（可选，高级功能）=====
+  # 配置了 account_pool 时启用多账号模式：自动在多个账号间加权轮询、429 限流冷却、
+  # 欠费禁用、失败自动切换下一个账号、主池挂掉自动降级到备池，实现高可用。
+  # 未配置时走原有单账号 Provider 路径（ai.primary），完全向后兼容。
+  #
+  # account_pool:
+  #   primary:  # 主账号池（主力模型，优先使用）
+  #     - name: "主账号-1"               # 账号标识（日志用，不含密钥）
+  #       provider: "anthropic"         # anthropic / openai（留空继承 ai.primary.provider）
+  #       api_key: "sk-ant-xxx"         # API Key（支持 "env:VAR_NAME" 从环境变量读取）
+  #       model: "claude-sonnet-4-20250514"  # 模型名（留空继承 ai.primary.model）
+  #       base_url: ""                  # 可选（留空继承 ai.primary.base_url）
+  #       weight: 1.5                   # 可选，基础权重（越大越优先，默认 1.0）
+  #
+  #     - name: "主账号-2"
+  #       provider: "anthropic"
+  #       api_key: "env:ANTHROPIC_API_KEY_2"  # 从环境变量 ANTHROPIC_API_KEY_2 读取
+  #       model: "claude-sonnet-4-20250514"
+  #       weight: 1.0
+  #
+  #   fallback:  # 备用账号池（备用模型或更便宜的模型，主池全挂时自动降级）
+  #     - name: "备用账号-haiku"
+  #       provider: "anthropic"
+  #       api_key: "sk-ant-backup-xxx"
+  #       model: "claude-haiku-4-20250311"  # 更便宜的模型，降级时使用
+  #
+  #   health:  # 健康度追踪配置（可选）
+  #     cooldown_429: 600          # 429 限流冷却时间（秒），默认 10 分钟
+  #     cooldown_quota: 86400      # 欠费/鉴权禁用时间（秒），默认 24 小时
+  #     success_window: 20         # 成功率统计窗口（最近 N 次请求）
+  #     min_success_rate: 0.5      # 最低成功率阈值（低于时权重按比例衰减）
+  #     availability_alert_threshold: 0.5  # 可用率低于该值时触发告警（走 alert.webhook）
+
 # 回复执行
 reply:
   mode: "clipboard"

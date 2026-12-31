@@ -2944,6 +2944,13 @@ class AnthropicProvider(AIProvider):
                     f"ref 不指定就取该仓库自己的默认分支，不要把别的仓库的分支名套过来。"
                 )
 
+        # 注入历史相似问答（从 ContextVar 读取，由 AIProvider.call() 设置）
+        from ai_assistant.core.historical_qa_retriever import get_historical_qa_prompt
+        historical_qa_prompt = get_historical_qa_prompt()
+        if historical_qa_prompt:
+            system_parts.append("")
+            system_parts.append(historical_qa_prompt)
+
         system_prompt = "\n".join(system_parts)
 
         # Agentic 循环
@@ -3786,6 +3793,13 @@ class AnthropicProvider(AIProvider):
             "回复要求：使用中文回答，说明查询目标（哪台机器、哪个应用），给出清晰的结果摘要；工具失败时解释可能原因。",
         ])
 
+        # 注入历史相似问答（从 ContextVar 读取，由 AIProvider.call() 设置）
+        from ai_assistant.core.historical_qa_retriever import get_historical_qa_prompt
+        historical_qa_prompt = get_historical_qa_prompt()
+        if historical_qa_prompt:
+            system_parts.append("")
+            system_parts.append(historical_qa_prompt)
+
         system_prompt = "\n".join(system_parts)
 
         # Operations Agentic 循环
@@ -4595,6 +4609,12 @@ class AnthropicProvider(AIProvider):
             feedback_prompt = self._build_feedback_prompt(session_id)
             if feedback_prompt:
                 system_parts.append(feedback_prompt)
+
+            # 注入历史相似问答（从 ContextVar 读取，由 AIProvider.call() 设置）
+            from ai_assistant.core.historical_qa_retriever import get_historical_qa_prompt
+            historical_qa_prompt = get_historical_qa_prompt()
+            if historical_qa_prompt:
+                system_parts.append(historical_qa_prompt)
 
             system_prompt = "\n\n".join(system_parts)
 
