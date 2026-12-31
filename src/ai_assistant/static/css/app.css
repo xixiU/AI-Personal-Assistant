@@ -218,9 +218,9 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 /* 问答历史 / 反馈记录表格列宽。
    时间/用户/来源/反馈/操作为固定列，问题与回答（反馈内容）自适应并截断，
    保证操作列留在视口内。 */
-.qa-table th:nth-child(1), .qa-table td:nth-child(1) { width: 120px; white-space: nowrap; } /* 时间 */
+.qa-table th:nth-child(1), .qa-table td:nth-child(1) { width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 时间 */
 .qa-table th:nth-child(2), .qa-table td:nth-child(2) { width: 150px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 用户 */
-.qa-table th:nth-child(3), .qa-table td:nth-child(3) { width: 100px; white-space: nowrap; } /* 来源 */
+.qa-table th:nth-child(3), .qa-table td:nth-child(3) { width: 100px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 来源 */
 .qa-table th:nth-child(4), .qa-table td:nth-child(4) { width: auto; min-width: 300px; } /* 问题 */
 .qa-table th:nth-child(5), .qa-table td:nth-child(5) { width: auto; min-width: 300px; } /* 回答 / 反馈内容 */
 .qa-table th:nth-child(6), .qa-table td:nth-child(6) { width: 100px; text-align: center; white-space: nowrap; } /* 反馈 / 类型 */
@@ -236,8 +236,8 @@ table.table { width: 100%; border-collapse: collapse; table-layout: fixed; }
 .users-table th:nth-child(4), .users-table td:nth-child(4) { width: 80px; white-space: nowrap; } /* 角色 */
 .users-table th:nth-child(5), .users-table td:nth-child(5) { width: 80px; white-space: nowrap; } /* 状态 */
 .users-table th:nth-child(6), .users-table td:nth-child(6) { width: 80px; white-space: nowrap; } /* 飞书 */
-.users-table th:nth-child(7), .users-table td:nth-child(7) { width: 160px; white-space: nowrap; } /* 创建时间 */
-.users-table th:nth-child(8), .users-table td:nth-child(8) { width: 160px; white-space: nowrap; } /* 最近登录 */
+.users-table th:nth-child(7), .users-table td:nth-child(7) { width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 创建时间 */
+.users-table th:nth-child(8), .users-table td:nth-child(8) { width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; } /* 最近登录 */
 .users-table th:nth-child(9), .users-table td:nth-child(9) { width: 90px; white-space: nowrap; } /* 提问数 */
 .users-table th:nth-child(10), .users-table td:nth-child(10) { width: 320px; white-space: nowrap; } /* 操作 */
 .users-table th.sortable { cursor: pointer; user-select: none; }
